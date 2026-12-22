@@ -7,6 +7,7 @@ import 'package:file_transfer_plus/net/protocol.dart';
 import 'package:file_transfer_plus/net/server.dart';
 import 'package:file_transfer_plus/net/transfers.dart';
 import 'package:file_transfer_plus/services/discovery_service.dart';
+import 'package:file_transfer_plus/services/file_opener_service.dart';
 import 'package:file_transfer_plus/services/usb_discovery_service.dart';
 import 'package:file_transfer_plus/ui/external_drop.dart';
 import 'package:flutter/gestures.dart';
@@ -102,7 +103,9 @@ void main() {
     await connect(tester);
     expect(find.text('photo.jpg'), findsOneWidget);
 
-    await doubleTap(tester, 'photo.jpg');
+    await tester.tap(find.text('photo.jpg'));
+    await tester.pump();
+    await tester.tap(find.byTooltip('Download selected'));
     await until(tester, () => File(path('local', 'photo.jpg')).existsSync());
 
     await tester.tap(find.byTooltip('Expand'));
@@ -268,6 +271,50 @@ void main() {
     expect(model.clipboard, isNull);
   });
 
+  testWidgets('double-click opens files', (tester) async {
+    await setUpApp(tester, const Size(1280, 800));
+    File(path('shared', 'tool.exe')).writeAsStringSync('program');
+    final opener = model.opener = _FakeOpener();
+    model.previews = PreviewCache(() async => temp);
+    await connect(tester);
+
+    await doubleTap(tester, 'notes.txt');
+    await until(tester, () => opener.opened.isNotEmpty);
+    expect(opener.opened, [path('local', 'notes.txt')]);
+    expect(model.logs.value.last.message, 'Opening notes.txt...');
+    expect(model.transfers.tasks, isEmpty);
+
+    await doubleTap(tester, 'photo.jpg');
+    await until(tester, () => opener.opened.length == 2);
+    expect(p.basename(opener.opened.last), 'photo.jpg');
+    expect(File(opener.opened.last).readAsStringSync(), 'photo');
+    expect(File(path('local', 'photo.jpg')).existsSync(), isFalse);
+    // Unchanged, so not downloaded again.
+    await tester.pump(const Duration(seconds: 1));
+    await doubleTap(tester, 'photo.jpg');
+    await until(tester, () => opener.opened.length == 3);
+    expect(opener.opened[2], opener.opened[1]);
+    expect(model.transfers.tasks, hasLength(1));
+
+    await doubleTap(tester, 'tool.exe');
+    await tester.pumpAndSettle();
+    expect(find.text('Open "tool.exe"?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(model.transfers.tasks, hasLength(1));
+
+    await rightClick(tester, find.text('notes.txt').first);
+    await choose(tester, 'Open');
+    await until(tester, () => opener.opened.length == 4);
+    await rightClick(tester, find.text('notes.txt').first);
+    await choose(tester, 'Upload');
+    await until(
+      tester,
+      () => model.remote.items.any((item) => item.name == 'notes.txt'),
+    );
+    expect(File(path('shared', 'notes.txt')).existsSync(), isTrue);
+  });
+
   testWidgets('keyboard shortcuts', (tester) async {
     await setUpApp(tester, const Size(1280, 800));
     Future<void> press(LogicalKeyboardKey key, {bool shift = false}) async {
@@ -337,7 +384,9 @@ void main() {
     await setUpApp(tester, const Size(1280, 800));
     File(path('shared', 'notes.txt')).writeAsStringSync('old');
     await connect(tester);
-    await doubleTap(tester, 'notes.txt');
+    await tester.tap(find.text('notes.txt').first);
+    await tester.pump();
+    await tester.tap(find.byTooltip('Upload selected'));
     await tester.pumpAndSettle();
     expect(find.text('Already exists'), findsOneWidget);
     expect(model.transfers.tasks, isEmpty);
@@ -508,6 +557,13 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Let other devices connect'), findsOneWidget);
   });
+}
+
+class _FakeOpener extends FileOpenerService {
+  final List<String> opened = [];
+
+  @override
+  Future<void> open(String path) async => opened.add(path);
 }
 
 class _FakeDiscovery extends DiscoveryService {

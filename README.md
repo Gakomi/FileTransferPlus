@@ -11,8 +11,11 @@ FileZilla-style two-pane window. Built with Flutter.
 2. Click the other device under **Nearby devices**. The first time, check that
    both screens show the same number and choose **Allow** on the other device.
    After that, one click is enough.
-3. Double-click a file, or select items and press the arrow button. They go to
-   the folder open in the other pane.
+3. Select items and press the arrow button. They go to the folder open in the
+   other pane.
+
+Double-click a file to open it. A remote file is downloaded to a temporary
+folder first; changes to that copy are not sent back.
 
 You can also drag items to the other pane or onto one of its folders, and drop
 files from Dolphin, Nautilus or Windows Explorer onto the remote pane.

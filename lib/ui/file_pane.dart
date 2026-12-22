@@ -7,6 +7,7 @@ import '../app/file_source.dart';
 import '../app/pane_controller.dart';
 import '../net/log.dart';
 import '../net/transfers.dart';
+import '../services/file_opener_service.dart';
 import 'external_drop.dart';
 import 'format.dart';
 import 'item_drag.dart';
@@ -90,7 +91,7 @@ class _FilePaneState extends State<FilePane> {
       if (item.isDirectory) {
         _pane.open(item.path);
       } else {
-        _send(widget.direction, [item]);
+        _open(item);
       }
       return;
     }
@@ -168,6 +169,34 @@ class _FilePaneState extends State<FilePane> {
     } on Object catch (e) {
       _report('Could not create folder: ${describeError(e)}');
     }
+  }
+
+  Future<void> _open(FileItem item) async {
+    // Opening a program runs it here, with this user's rights.
+    if (!_isLocal && FileOpenerService.isProgram(item.name)) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: Text('Open "${item.name}"?'),
+          content: const Text(
+            'This file can run as a program on this device. Only open it if '
+            'you trust where it comes from.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('Open'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true) return;
+    }
+    await widget.model.openFile(_pane, item);
   }
 
   void _copy() => widget.model.copyToClipboard(_pane, _pane.selection);
@@ -252,6 +281,7 @@ class _FilePaneState extends State<FilePane> {
       IconData icon,
       VoidCallback action, {
       bool enabled = true,
+      bool bold = false,
     }) => PopupMenuItem(
       value: action,
       enabled: enabled,
@@ -259,7 +289,13 @@ class _FilePaneState extends State<FilePane> {
         children: [
           Icon(icon, size: 18),
           const SizedBox(width: 12),
-          Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+          Flexible(
+            child: Text(
+              label,
+              overflow: TextOverflow.ellipsis,
+              style: bold ? const TextStyle(fontWeight: FontWeight.bold) : null,
+            ),
+          ),
         ],
       ),
     );
@@ -270,6 +306,19 @@ class _FilePaneState extends State<FilePane> {
         Offset.zero & overlay.size,
       ),
       items: [
+        if (single != null)
+          entry(
+            'Open',
+            Icons.open_in_new,
+            () => single.isDirectory ? _pane.open(single.path) : _open(single),
+            bold: true,
+          ),
+        entry(
+          _isLocal ? 'Upload' : 'Download',
+          _isLocal ? Icons.upload : Icons.download,
+          () => _send(widget.direction, selection),
+          enabled: selection.isNotEmpty && widget.model.connection != null,
+        ),
         entry('Copy', Icons.copy, _copy, enabled: selection.isNotEmpty),
         entry(
           into == null ? 'Paste' : 'Paste into "${into.name}"',

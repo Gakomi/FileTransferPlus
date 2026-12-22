@@ -19,6 +19,7 @@ dependencies:
   bonsoir: ^7.1.6
   archive: ^4.7.1
   desktop_drop: ^0.9.2
+  open_filex: ^5.0.0
 
 dev_dependencies:
   flutter_test:

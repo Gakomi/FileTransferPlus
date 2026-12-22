@@ -17,6 +17,7 @@ import '../net/server.dart';
 import '../net/transfers.dart';
 import '../services/adb_installer_service.dart';
 import '../services/discovery_service.dart';
+import '../services/file_opener_service.dart';
 import '../services/firewall_service.dart';
 import '../services/usb_discovery_service.dart';
 import 'file_source.dart';
@@ -170,6 +171,15 @@ class AppModel extends ChangeNotifier {
   final ValueNotifier<PairingRequest?> pairingRequest = ValueNotifier(null);
   Completer<void>? _cancelConnect;
   FileClipboard? clipboard;
+
+  FileOpenerService opener = FileOpenerService();
+  PreviewCache previews = PreviewCache(getTemporaryDirectory);
+
+  /// Downloads to open when done, with the remote file.
+  final Map<TransferTask, FileItem> _opening = {};
+
+  /// Copies already downloaded from the connected device, by remote path.
+  final Map<String, String> _previewed = {};
   bool _disposed = false;
 
   Endpoint? get connection => _remoteSource?.endpoint;
@@ -188,6 +198,7 @@ class AppModel extends ChangeNotifier {
   Future<void> start({Future<void>? networkReady}) async {
     _usbChanges = usb.devices.listen((_) => _publishNearby());
     unawaited(_startUsb());
+    unawaited(previews.clean());
     await Future.wait([
       local.attach(const LocalSource(), localStart),
       Future.value(networkReady).then((_) => _startServices()),
@@ -471,6 +482,7 @@ class AppModel extends ChangeNotifier {
     if (source == null) return;
     _remoteSource = null;
     if (identical(clipboard?.source, source)) clipboard = null;
+    _previewed.clear();
     device = null;
     source.close();
     remote.detach();
@@ -655,7 +667,76 @@ class AppModel extends ChangeNotifier {
     }
   }
 
+  /// Opens a file with the system's default app; a remote one is downloaded to
+  /// a temporary folder first.
+  Future<void> openFile(PaneController pane, FileItem item) async {
+    if (identical(pane, local)) return _open(item.path);
+    final endpoint = connection;
+    if (endpoint == null) return;
+    if (_opening.entries.any(
+      (e) => e.value.path == item.path && !e.key.isFinished,
+    )) {
+      return;
+    }
+    if (!isSafeName(item.name)) {
+      log(
+        LogEntry('Cannot open ${item.path}: name not allowed', LogLevel.error),
+      );
+      return;
+    }
+    try {
+      final previous = _previewed[item.path];
+      if (previous != null && await _isCopyOf(previous, item)) {
+        return await _open(previous);
+      }
+      final path = await previews.newPath(item.name);
+      final task = transfers.enqueue(
+        endpoint: endpoint,
+        direction: TransferDirection.download,
+        localPath: path,
+        remotePath: item.path,
+        size: item.size,
+      );
+      _opening[task] = item;
+    } on Object catch (e) {
+      log(
+        LogEntry(
+          'Cannot open ${item.path}: ${describeError(e)}',
+          LogLevel.error,
+        ),
+      );
+    }
+  }
+
+  /// Whether neither the copy nor the original changed since the download.
+  /// File systems keep times with different precision.
+  static Future<bool> _isCopyOf(String path, FileItem item) async {
+    final stat = await FileStat.stat(path);
+    return stat.type == FileSystemEntityType.file &&
+        stat.size == item.size &&
+        stat.modified.difference(item.modified).abs() <
+            const Duration(seconds: 2);
+  }
+
+  Future<void> _open(String path) async {
+    final name = p.basename(path);
+    log(LogEntry('Opening $name...'));
+    try {
+      await opener.open(path);
+    } on Object catch (e) {
+      log(LogEntry('Cannot open $name: ${describeError(e)}', LogLevel.error));
+    }
+  }
+
   void _transferFinished(TransferTask task) {
+    // Kept after a failure, as the transfer can be retried.
+    if (_opening.containsKey(task)) {
+      if (task.status != TransferStatus.completed) return;
+      final item = _opening.remove(task)!;
+      if (task.endpoint == connection) _previewed[item.path] = task.localPath;
+      unawaited(_open(task.localPath));
+      return;
+    }
     if (task.status == TransferStatus.completed) {
       _scheduleRefresh(_target(task.direction));
     }
