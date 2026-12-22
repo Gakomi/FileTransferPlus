@@ -1,0 +1,129 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.50.4'
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: flutter test
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: android
+            os: ubuntu-24.04
+          - target: linux
+            os: ubuntu-24.04
+          - target: windows
+            os: windows-latest
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - if: matrix.target == 'android'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - run: flutter pub get --enforce-lockfile
+
+      # Tag v1.2.3 -> version 1.2.3; manual runs use the pubspec version.
+      - name: Resolve version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' pubspec.yaml | tr -d '\r')"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          mkdir -p dist
+
+      - name: Build APK
+        if: matrix.target == 'android'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE" ]]; then
+            export ANDROID_KEYSTORE_PATH="$RUNNER_TEMP/release.p12"
+            base64 -d <<< "$KEYSTORE" > "$ANDROID_KEYSTORE_PATH"
+          else
+            echo "::warning::No signing key configured; this APK cannot update earlier ones."
+          fi
+          flutter build apk --release --build-name="$VERSION" --build-number="$GITHUB_RUN_NUMBER"
+          cp build/app/outputs/flutter-apk/app-release.apk "dist/FileTransferPlus-$VERSION-android.apk"
+
+      - name: Build Linux bundle
+        if: matrix.target == 'linux'
+        run: |
+          flutter build linux --release --build-name="$VERSION" --build-number="$GITHUB_RUN_NUMBER"
+          cp packaging/linux/firewall.sh build/linux/x64/release/bundle/
+          tar -czf "dist/FileTransferPlus-$VERSION-linux-x64.tar.gz" \
+            --transform 's,^bundle,FileTransferPlus,' -C build/linux/x64/release bundle
+
+      # The .exe needs its sibling DLLs and data/ folder, so ship the whole directory.
+      - name: Build Windows bundle
+        if: matrix.target == 'windows'
+        run: |
+          flutter build windows --release --build-name="$VERSION" --build-number="$GITHUB_RUN_NUMBER"
+          cp packaging/windows/firewall.ps1 build/windows/x64/runner/Release/
+          cd build/windows/x64/runner/Release
+          7z a "$GITHUB_WORKSPACE/dist/FileTransferPlus-$VERSION-windows-x64.zip" .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum * > SHA256SUMS
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true
