@@ -84,7 +84,19 @@ jobs:
           else
             echo "::warning::No signing key configured; this APK cannot update earlier ones."
           fi
-          flutter build apk --release --build-name="$VERSION" --build-number="$GITHUB_RUN_NUMBER"
+          # Gradle downloads a lot, so a network error should not end the release.
+          # The annotation shows the reason without opening the log.
+          for attempt in 1 2 3; do
+            if flutter build apk --release --build-name="$VERSION" \
+              --build-number="$GITHUB_RUN_NUMBER" 2>&1 | tee "$RUNNER_TEMP/apk.log"; then
+              break
+            fi
+            reason="$(grep -A 12 -m 1 'What went wrong' "$RUNNER_TEMP/apk.log" || tail -n 15 "$RUNNER_TEMP/apk.log")"
+            reason="${reason//'%'/%25}"
+            echo "::warning::APK build attempt $attempt failed:%0A${reason//$'\n'/%0A}"
+            if [[ $attempt == 3 ]]; then exit 1; fi
+            sleep 30
+          done
           cp build/app/outputs/flutter-apk/app-release.apk "dist/FileTransferPlus-$VERSION-android.apk"
 
       - name: Build Linux bundle
