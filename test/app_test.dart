@@ -296,6 +296,16 @@ void main() {
     expect(opener.opened[2], opener.opened[1]);
     expect(model.transfers.tasks, hasLength(1));
 
+    opener.error = const RemoteException(FileOpenerService.noAppCode, '');
+    await tester.pump(const Duration(seconds: 1));
+    await doubleTap(tester, 'photo.jpg');
+    await until(
+      tester,
+      () =>
+          model.logs.value.last.message == 'No default app found for photo.jpg',
+    );
+    opener.error = null;
+
     await doubleTap(tester, 'tool.exe');
     await tester.pumpAndSettle();
     expect(find.text('Open "tool.exe"?'), findsOneWidget);
@@ -561,9 +571,13 @@ void main() {
 
 class _FakeOpener extends FileOpenerService {
   final List<String> opened = [];
+  Object? error;
 
   @override
-  Future<void> open(String path) async => opened.add(path);
+  Future<void> open(String path) async {
+    if (error case final error?) throw error;
+    opened.add(path);
+  }
 }
 
 class _FakeDiscovery extends DiscoveryService {

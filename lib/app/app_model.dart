@@ -724,7 +724,16 @@ class AppModel extends ChangeNotifier {
     try {
       await opener.open(path);
     } on Object catch (e) {
-      log(LogEntry('Cannot open $name: ${describeError(e)}', LogLevel.error));
+      final noApp =
+          e is RemoteException && e.code == FileOpenerService.noAppCode;
+      log(
+        LogEntry(
+          noApp
+              ? 'No default app found for $name'
+              : 'Cannot open $name: ${describeError(e)}',
+          LogLevel.error,
+        ),
+      );
     }
   }
 

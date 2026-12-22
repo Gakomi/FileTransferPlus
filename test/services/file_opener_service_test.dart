@@ -22,36 +22,60 @@ void main() {
     expect(variables.values, [path]);
   });
 
-  test('Linux passes the name to xdg-open unchanged', () async {
-    final temp = await Directory.systemTemp.createTemp('opener');
-    addTearDown(() => temp.delete(recursive: true));
-    final seen = File(p.join(temp.path, 'seen'));
-    final tool = File(p.join(temp.path, 'xdg-open'))
-      ..writeAsStringSync(
-        '#!/bin/sh\nprintf %s "\$1" > "${seen.path}"\nexit \$CODE\n',
-      );
-    await Process.run('chmod', ['+x', tool.path]);
-    FileOpenerService opener(String path, int code) => FileOpenerService(
-      operatingSystem: 'linux',
-      run: (executable, arguments, {environment}) => Process.run(
-        '/bin/$executable',
-        arguments,
-        environment: {'PATH': path, 'CODE': '$code'},
-      ),
-    );
-    const name = '/x/a "b" \$(touch c);&.txt';
-    await opener(temp.path, 0).open(name);
-    expect(seen.readAsStringSync(), name);
-    Matcher fails(String text) =>
-        throwsA(isA<RemoteException>().having((e) => e.message, '', text));
-    await expectLater(
-      opener(temp.path, 3).open(name),
-      fails('no app can open this file'),
-    );
-    await expectLater(
-      opener('/nowhere', 0).open(name),
-      fails('xdg-open is not installed'),
-    );
+  group('Linux', () {
+    late Directory temp;
+    late File file;
+    setUp(() async {
+      temp = await Directory.systemTemp.createTemp('opener');
+      file = File(p.join(temp.path, 'a "b" \$(touch c);&.txt'))..createSync();
+    });
+    tearDown(() => temp.delete(recursive: true));
+
+    test('passes the name to gio unchanged', () async {
+      final seen = File(p.join(temp.path, 'seen'));
+      final tool = File(p.join(temp.path, 'gio'))
+        ..writeAsStringSync('#!/bin/sh\nprintf "%s|" "\$@" > "${seen.path}"\n');
+      await Process.run('chmod', ['+x', tool.path]);
+      await FileOpenerService(
+        operatingSystem: 'linux',
+        run: (executable, arguments, {environment}) => Process.run(
+          '/bin/$executable',
+          arguments,
+          environment: {'PATH': temp.path},
+        ),
+      ).open(file.path);
+      expect(seen.readAsStringSync(), 'open|${file.path}|');
+    });
+
+    /// Opens [file] with tools that exit with these codes; returns which ran.
+    Future<List<String>> open(int gio, [int xdgOpen = 0]) async {
+      final ran = <String>[];
+      await FileOpenerService(
+        operatingSystem: 'linux',
+        run: (executable, arguments, {environment}) async {
+          ran.add(arguments[3]);
+          final code = arguments[3] == 'gio' ? gio : xdgOpen;
+          return ProcessResult(1, code, '', '');
+        },
+      ).open(file.path);
+      return ran;
+    }
+
+    Matcher fails(String code) =>
+        throwsA(isA<RemoteException>().having((e) => e.code, 'code', code));
+
+    test('uses the system xdg-open only without gio', () async {
+      expect(await open(0), ['gio']);
+      expect(await open(127), ['gio', '/usr/bin/xdg-open']);
+    });
+
+    test('tells a missing app from other errors', () async {
+      await expectLater(open(2), fails(FileOpenerService.noAppCode));
+      await expectLater(open(127, 3), fails(FileOpenerService.noAppCode));
+      await expectLater(open(127, 127), fails('open'));
+      file.deleteSync();
+      await expectLater(open(0), fails('open'));
+    });
   }, skip: !Platform.isLinux);
 
   test('recognises programs', () {

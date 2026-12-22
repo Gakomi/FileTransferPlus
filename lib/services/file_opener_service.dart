@@ -33,6 +33,10 @@ class FileOpenerService {
   static bool isProgram(String name) =>
       _programs.contains(p.extension(name).toLowerCase());
 
+  /// Code of the exception thrown when no app is registered for a file.
+  static const noAppCode = 'no_app';
+  static const _noApp = RemoteException(noAppCode, 'no default app found');
+
   /// Throws if there is no app for [path] or it cannot be started.
   Future<void> open(String path) => switch (_os) {
     'android' => _openAndroid(path),
@@ -46,29 +50,41 @@ class FileOpenerService {
       case ResultType.done:
         return;
       case ResultType.noAppToOpen:
-        throw const RemoteException('open', 'no app can open this file');
+        throw _noApp;
       default:
         throw RemoteException('open', result.message);
     }
   }
 
   Future<void> _openLinux(String path) async {
-    // Without output pipes, as the opened app would inherit them and could
-    // fail once this app closes.
-    final code = await _launch('sh', [
-      '-c',
-      r'exec xdg-open "$1" >/dev/null 2>&1',
-      'sh',
-      path,
-    ]);
+    if (!await File(path).exists()) {
+      throw const RemoteException('open', 'the file does not exist');
+    }
+    var code = await _launchLinux(['gio', 'open', path]);
     if (code == 0) return;
-    throw RemoteException('open', switch (code) {
-      2 => 'the file does not exist',
-      3 => 'no app can open this file',
-      127 => 'xdg-open is not installed',
-      _ => 'xdg-open failed (exit code $code)',
-    });
+    if (code != _notInstalled) {
+      if (code == 2) throw _noApp;
+      throw RemoteException('open', 'gio failed (exit code $code)');
+    }
+    // By its full path, as a script earlier in PATH may send everything to a
+    // browser.
+    code = await _launchLinux(['/usr/bin/xdg-open', path]);
+    if (code == 0) return;
+    if (code == 3) throw _noApp;
+    throw RemoteException(
+      'open',
+      code == _notInstalled
+          ? 'neither gio nor xdg-open is installed'
+          : 'xdg-open failed (exit code $code)',
+    );
   }
+
+  static const _notInstalled = 127;
+
+  /// Runs without output pipes, as the opened app would inherit them and could
+  /// fail once this app closes. Not detached, which would hide the exit code.
+  Future<int> _launchLinux(List<String> command) =>
+      _launch('sh', ['-c', r'exec "$@" >/dev/null 2>&1', 'sh', ...command]);
 
   Future<void> _openWindows(String path) async {
     final system = Platform.environment['SystemRoot'] ?? r'C:\Windows';
@@ -85,7 +101,7 @@ class FileOpenerService {
       environment: {'FTPLUS_OPEN': path},
     );
     if (code != 0) {
-      throw const RemoteException('open', 'no app can open this file');
+      throw _noApp;
     }
   }
 
