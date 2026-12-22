@@ -21,8 +21,16 @@ code, can open the shared folder; create a new code to revoke all access.
 
 ## Firewall
 
-The app uses UDP 45454 (discovery) and TCP 45455 (transfers). If other devices
-cannot find or reach this one, run the script included in the download:
+The app uses UDP 45454 (discovery) and TCP 45455 (transfers). At startup it
+checks ufw, firewalld or Windows Firewall and, if needed, asks for permission to
+open these ports. To undo that:
+
+- ufw: `sudo ufw delete allow 45454/udp && sudo ufw delete allow 45455/tcp`
+- firewalld: `sudo firewall-cmd --permanent --remove-port=45454/udp --remove-port=45455/tcp && sudo firewall-cmd --reload`
+- Windows, as administrator: `netsh advfirewall firewall delete rule name=FileTransferPlus`
+
+The scripts included in the download are stricter: they open the ports to
+private networks only.
 
 - Linux (ufw or firewalld): `sudo ./firewall.sh`, undo with `sudo ./firewall.sh remove`
 - Windows: `powershell -ExecutionPolicy Bypass -File firewall.ps1`, undo with `-Remove`

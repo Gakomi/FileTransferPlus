@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
@@ -9,7 +10,6 @@ import 'ui/home_page.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final model = await AppModel.load();
-  unawaited(model.start());
   AppLifecycleListener(
     onResume: model.checkStorageAccess,
     onExitRequested: () async {
@@ -18,6 +18,11 @@ Future<void> main() async {
     },
   );
   runApp(FileTransferPlusApp(model: model));
+  await WidgetsBinding.instance.endOfFrame;
+  final firewall = model.firewall.ensureFirewallRules();
+  // Windows shows its own firewall prompt when a program starts listening
+  // without a rule, so there the network services wait for ours.
+  unawaited(model.start(networkReady: Platform.isWindows ? firewall : null));
 }
 
 class FileTransferPlusApp extends StatelessWidget {

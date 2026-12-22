@@ -15,6 +15,7 @@ import '../net/remote_path.dart';
 import '../net/server.dart';
 import '../net/transfers.dart';
 import '../services/discovery_service.dart';
+import '../services/firewall_service.dart';
 import 'file_source.dart';
 import 'pane_controller.dart';
 
@@ -105,6 +106,11 @@ class AppModel extends ChangeNotifier {
   final PaneController remote = PaneController();
   final ValueNotifier<List<LogEntry>> logs = ValueNotifier(const []);
   late final TransferManager transfers;
+  late final firewall = FirewallService(
+    onLog: log,
+    wasConfigured: () => _preferences.getBool('firewallConfigured') ?? false,
+    markConfigured: () => _preferences.setBool('firewallConfigured', true),
+  );
   late DeviceIdentity self;
   late ShareSettings share;
 
@@ -139,10 +145,11 @@ class AppModel extends ChangeNotifier {
     logs.value = [...entries.skip(skip), entry];
   }
 
-  Future<void> start() async {
+  /// Shows local files at once, and goes online after [networkReady].
+  Future<void> start({Future<void>? networkReady}) async {
     await Future.wait([
       local.attach(const LocalSource(), localStart),
-      _startServices(),
+      Future.value(networkReady).then((_) => _startServices()),
     ]);
     if (Platform.isAndroid) {
       needsStorageAccess = true;
@@ -152,6 +159,7 @@ class AppModel extends ChangeNotifier {
   }
 
   Future<void> _startServices() async {
+    if (_disposed) return;
     if (share.enabled) {
       try {
         await Directory(share.folder).create(recursive: true);
