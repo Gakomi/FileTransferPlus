@@ -8,6 +8,9 @@ import 'package:file_transfer_plus/net/server.dart';
 import 'package:file_transfer_plus/net/transfers.dart';
 import 'package:file_transfer_plus/services/discovery_service.dart';
 import 'package:file_transfer_plus/services/usb_discovery_service.dart';
+import 'package:file_transfer_plus/ui/external_drop.dart';
+import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -15,6 +18,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// Drives the real UI against a real server on the loopback interface.
 void main() {
+  setUpAll(() => ExternalDrop.supported = false);
   late Directory temp;
   late AppModel model;
   late FileServerHandle server;
@@ -134,6 +138,200 @@ void main() {
     expect(model.local.path, '/');
     expect(model.logs.value.last.message, '/proc/1/fd: Permission denied');
   }, skip: !Platform.isLinux);
+
+  Future<void> rightClick(WidgetTester tester, Finder finder) async {
+    await tester.tap(
+      finder,
+      buttons: kSecondaryButton,
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> choose(WidgetTester tester, String entry) async {
+    await tester.tap(find.widgetWithText(PopupMenuItem<VoidCallback>, entry));
+    await tester.pumpAndSettle();
+  }
+
+  Future<void> drag(
+    WidgetTester tester,
+    Finder from,
+    Offset to, {
+    PointerDeviceKind kind = PointerDeviceKind.mouse,
+  }) async {
+    final gesture = await tester.startGesture(
+      tester.getCenter(from),
+      kind: kind,
+    );
+    if (kind == PointerDeviceKind.touch) {
+      await tester.pump(const Duration(milliseconds: 600));
+    }
+    await gesture.moveBy(const Offset(10, 0));
+    await tester.pump();
+    await gesture.moveTo(to);
+    await tester.pump();
+    await gesture.up();
+    await tester.pump();
+  }
+
+  for (final kind in [PointerDeviceKind.mouse, PointerDeviceKind.touch]) {
+    testWidgets('drags between the panes by ${kind.name}', (tester) async {
+      await setUpApp(tester, const Size(1280, 800));
+      await connect(tester);
+      await drag(
+        tester,
+        find.text('photo.jpg'),
+        tester.getCenter(find.text('docs')),
+        kind: kind,
+      );
+      await until(
+        tester,
+        () => File(path('local', 'docs', 'photo.jpg')).existsSync(),
+      );
+      await drag(
+        tester,
+        find.text('notes.txt'),
+        tester.getCenter(find.text('Remote')) + const Offset(100, 200),
+        kind: kind,
+      );
+      await until(tester, () => File(path('shared', 'notes.txt')).existsSync());
+      // Within one pane, nothing happens.
+      await drag(
+        tester,
+        find.text('notes.txt').first,
+        tester.getCenter(find.text('docs')),
+        kind: kind,
+      );
+      expect(model.transfers.tasks, hasLength(2));
+      expect(find.text('Rename'), findsNothing);
+      // Let the refresh after the upload finish.
+      await until(
+        tester,
+        () =>
+            model.remote.items.any((item) => item.name == 'notes.txt') &&
+            !model.remote.loading &&
+            !model.local.loading,
+      );
+    });
+  }
+
+  testWidgets('menu renames, copies and deletes on both sides', (tester) async {
+    await setUpApp(tester, const Size(1280, 800));
+    await connect(tester);
+
+    // Remote -> remote, on the other device itself.
+    await rightClick(tester, find.text('photo.jpg'));
+    await choose(tester, 'Copy');
+    await rightClick(tester, find.text('photo.jpg'));
+    await choose(tester, 'Paste');
+    await until(
+      tester,
+      () => find.text('photo (copy).jpg').evaluate().isNotEmpty,
+    );
+    expect(model.transfers.tasks, isEmpty);
+
+    // Remote -> local folder.
+    await rightClick(tester, find.text('docs'));
+    await choose(tester, 'Paste into "docs"');
+    await until(
+      tester,
+      () => File(path('local', 'docs', 'photo.jpg')).existsSync(),
+    );
+
+    await rightClick(tester, find.text('photo (copy).jpg'));
+    await choose(tester, 'Rename');
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.byType(TextField),
+      ),
+      'new.jpg',
+    );
+    await tester.tap(find.widgetWithText(FilledButton, 'Rename'));
+    await until(tester, () => File(path('shared', 'new.jpg')).existsSync());
+    await until(
+      tester,
+      () => model.remote.items.any((i) => i.name == 'new.jpg'),
+    );
+    await tester.pumpAndSettle();
+
+    await rightClick(tester, find.text('new.jpg'));
+    await choose(tester, 'Delete');
+    expect(File(path('shared', 'new.jpg')).existsSync(), isTrue);
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await until(tester, () => find.text('new.jpg').evaluate().isEmpty);
+    expect(File(path('shared', 'new.jpg')).existsSync(), isFalse);
+
+    // The clipboard does not outlive the connection.
+    await tester.tap(find.text('Disconnect'));
+    await tester.pump();
+    expect(model.clipboard, isNull);
+  });
+
+  testWidgets('keyboard shortcuts', (tester) async {
+    await setUpApp(tester, const Size(1280, 800));
+    Future<void> press(LogicalKeyboardKey key, {bool shift = false}) async {
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      if (shift) await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(key);
+      if (shift) await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pump();
+    }
+
+    await tester.tap(find.text('notes.txt'));
+    await tester.pump();
+    await press(LogicalKeyboardKey.keyC);
+    await press(LogicalKeyboardKey.keyV);
+    await until(
+      tester,
+      () => find.text('notes (copy).txt').evaluate().isNotEmpty,
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.f2);
+    await tester.pumpAndSettle();
+    expect(find.text('Rename'), findsNWidgets(2));
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(find.text('Delete "notes.txt"?'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    await press(LogicalKeyboardKey.keyN, shift: true);
+    await tester.pumpAndSettle();
+    expect(find.text('New folder'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+
+    // Typing in the path field must not touch files.
+    await tester.tap(find.byType(TextField).first);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsNothing);
+  });
+
+  for (final size in [const Size(360, 740), const Size(1280, 800)]) {
+    testWidgets('long press opens the menu at ${size.width}', (tester) async {
+      await setUpApp(tester, size);
+      await tester.longPress(find.text('notes.txt'));
+      await tester.pumpAndSettle();
+      expect(find.text('Rename'), findsOneWidget);
+      await choose(tester, 'Select more');
+      await tester.tap(find.text('docs'));
+      await tester.pump();
+      expect(model.local.selection, hasLength(2));
+
+      // Below the last row: the menu of the folder itself.
+      await tester.longPressAt(
+        tester.getCenter(find.text('notes.txt')) + const Offset(0, 90),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('New folder'), findsOneWidget);
+      expect(find.text('Select more'), findsNothing);
+      expect(model.local.selection, isEmpty);
+    });
+  }
 
   testWidgets('asks before overwriting', (tester) async {
     await setUpApp(tester, const Size(1280, 800));

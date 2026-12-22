@@ -18,10 +18,16 @@ class HomePage extends StatelessWidget {
   Widget build(BuildContext context) {
     final log = LogView(logs: model.logs);
     final queue = QueueView(transfers: model.transfers);
-    final local = FilePane(model: model, direction: TransferDirection.upload);
-    final remote = FilePane(
+    // Dragging between the panes needs both on screen.
+    Widget local({bool canDrag = false}) => FilePane(
+      model: model,
+      direction: TransferDirection.upload,
+      canDrag: canDrag,
+    );
+    Widget remote({bool canDrag = false}) => FilePane(
       model: model,
       direction: TransferDirection.download,
+      canDrag: canDrag,
     );
     return Scaffold(
       body: PairingPrompt(
@@ -46,16 +52,16 @@ class HomePage extends StatelessWidget {
                             initialFraction: 0.68,
                             first: SplitView(
                               axis: Axis.horizontal,
-                              first: local,
-                              second: remote,
+                              first: local(canDrag: true),
+                              second: remote(canDrag: true),
                             ),
                             second: queue,
                           ),
                         )
                       : _Tabs(
                           tabs: {
-                            'Local': local,
-                            'Remote': remote,
+                            'Local': local(),
+                            'Remote': remote(),
                             'Queue': queue,
                             'Log': log,
                           },

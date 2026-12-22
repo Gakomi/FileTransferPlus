@@ -131,6 +131,12 @@ class PaneController extends ChangeNotifier {
     _changed();
   }
 
+  void clearSelection() {
+    if (_selected.isEmpty) return;
+    _selected.clear();
+    _changed();
+  }
+
   Future<void> createFolder(String name) async {
     await _source!.createFolder(_source!.join(_path, name));
     await refresh();

@@ -18,10 +18,12 @@ dependencies:
   basic_utils: ^5.8.2
   bonsoir: ^7.1.6
   archive: ^4.7.1
+  desktop_drop: ^0.9.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
+  cross_file_io: ^1.0.0
   flutter_lints: ^6.0.0
 
 flutter:

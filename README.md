@@ -14,6 +14,12 @@ FileZilla-style two-pane window. Built with Flutter.
 3. Double-click a file, or select items and press the arrow button. They go to
    the folder open in the other pane.
 
+You can also drag items to the other pane or onto one of its folders, and drop
+files from Dolphin, Nautilus or Windows Explorer onto the remote pane.
+Right-click, or press and hold on a touch screen, to copy, paste, rename or
+delete on either device. Shortcuts: Ctrl+C, Ctrl+V, F2, Delete, Ctrl+Shift+N.
+Deleting is permanent.
+
 Devices are found through mDNS and UDP broadcast. If a network blocks both, use
 **Enter address** with the pairing code shown on the other device.
 

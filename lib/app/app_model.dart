@@ -38,6 +38,14 @@ class ShareSettings {
   final bool readOnly;
 }
 
+/// Files copied in one of the panes, to be pasted in either.
+class FileClipboard {
+  const FileClipboard(this.source, this.items);
+
+  final FileSource source;
+  final List<FileItem> items;
+}
+
 /// Owns the networking services and everything the main window shows.
 class AppModel extends ChangeNotifier {
   AppModel({
@@ -161,6 +169,7 @@ class AppModel extends ChangeNotifier {
   /// A device asking this one for access.
   final ValueNotifier<PairingRequest?> pairingRequest = ValueNotifier(null);
   Completer<void>? _cancelConnect;
+  FileClipboard? clipboard;
   bool _disposed = false;
 
   Endpoint? get connection => _remoteSource?.endpoint;
@@ -461,6 +470,7 @@ class AppModel extends ChangeNotifier {
     final source = _remoteSource;
     if (source == null) return;
     _remoteSource = null;
+    if (identical(clipboard?.source, source)) clipboard = null;
     device = null;
     source.close();
     remote.detach();
@@ -486,30 +496,128 @@ class AppModel extends ChangeNotifier {
   PaneController _target(TransferDirection direction) =>
       direction == TransferDirection.upload ? remote : local;
 
-  /// Items whose name already exists in the destination folder.
-  List<FileItem> conflicts(TransferDirection direction, List<FileItem> items) {
-    final existing = {for (final item in _target(direction).items) item.name};
+  /// Items whose name already exists in [folder], by default the one open in
+  /// the destination pane.
+  Future<List<FileItem>> conflicts(
+    TransferDirection direction,
+    List<FileItem> items, {
+    String? folder,
+  }) async {
+    final target = _target(direction);
+    var present = target.items;
+    if (folder != null && folder != target.path) {
+      try {
+        present = await target.source?.list(folder) ?? const [];
+      } on Object {
+        // The transfer itself will report what is wrong.
+        present = const [];
+      }
+    }
+    final existing = {for (final item in present) item.name};
     return items.where((item) => existing.contains(item.name)).toList();
   }
 
-  /// Queues [items] into the folder currently open in the other pane.
+  void copyToClipboard(PaneController pane, List<FileItem> items) {
+    final source = pane.source;
+    if (source == null || items.isEmpty) return;
+    clipboard = FileClipboard(source, items);
+    log(LogEntry('Copied ${_names(items)}'));
+    _changed();
+  }
+
+  static String _names(List<FileItem> items) =>
+      items.length == 1 ? items.single.path : '${items.length} items';
+
+  /// Copies [items] of [pane] into [folder] on the same device. Existing files
+  /// stay; the copies get another name.
+  Future<String?> duplicate(
+    PaneController pane,
+    List<FileItem> items,
+    String folder,
+  ) => _change(pane, 'Copying ${_names(items)} to $folder', (source) async {
+    final taken = {
+      for (final item in await source.list(folder)) item.name.toLowerCase(),
+    };
+    for (final item in items) {
+      final name = freeName(item.name, taken, isDirectory: item.isDirectory);
+      taken.add(name.toLowerCase());
+      await source.copy(item.path, source.join(folder, name));
+    }
+  });
+
+  /// "a.txt", "a (copy).txt", "a (copy 2).txt", ...
+  @visibleForTesting
+  static String freeName(
+    String name,
+    Set<String> taken, {
+    required bool isDirectory,
+  }) {
+    final dot = isDirectory ? -1 : name.lastIndexOf('.');
+    final stem = dot > 0 ? name.substring(0, dot) : name;
+    final extension = dot > 0 ? name.substring(dot) : '';
+    var result = name;
+    for (var i = 1; taken.contains(result.toLowerCase()); i++) {
+      result = '$stem (copy${i == 1 ? '' : ' $i'})$extension';
+    }
+    return result;
+  }
+
+  Future<String?> rename(PaneController pane, FileItem item, String name) =>
+      _change(pane, 'Renaming ${item.path} to $name', (source) {
+        return source.rename(
+          item.path,
+          source.join(source.parent(item.path), name),
+        );
+      });
+
+  Future<String?> delete(PaneController pane, List<FileItem> items) =>
+      _change(pane, 'Deleting ${_names(items)}', (source) async {
+        for (final item in items) {
+          await source.delete(item.path);
+        }
+      });
+
+  /// Changes files in [pane] and refreshes it. Returns what went wrong.
+  Future<String?> _change(
+    PaneController pane,
+    String description,
+    Future<void> Function(FileSource source) action,
+  ) async {
+    final source = pane.source;
+    if (source == null) return null;
+    log(LogEntry(description));
+    try {
+      await action(source);
+      log(LogEntry('$description: done', LogLevel.success));
+      return null;
+    } on Object catch (e) {
+      final error = '$description failed: ${describeError(e)}';
+      log(LogEntry(error, LogLevel.error));
+      return error;
+    } finally {
+      _scheduleRefresh(pane);
+    }
+  }
+
+  /// Queues [items] into [folder], by default the one open in the other pane.
   Future<void> transfer(
     TransferDirection direction,
     List<FileItem> items, {
+    String? folder,
     bool overwrite = false,
   }) async {
     final endpoint = connection;
     final target = _target(direction);
     final source = target.source;
     if (endpoint == null || source == null) return;
-    final folder = target.path;
+    final into = folder ?? target.path;
     final isUpload = direction == TransferDirection.upload;
     for (final item in items) {
       if (!isUpload && !isSafeName(item.name)) {
         log(LogEntry('Skipped ${item.path}: name not allowed', LogLevel.error));
         continue;
       }
-      final destination = source.join(folder, item.name);
+      final destination = source.join(into, item.name);
       if (!item.isDirectory) {
         transfers.enqueue(
           endpoint: endpoint,

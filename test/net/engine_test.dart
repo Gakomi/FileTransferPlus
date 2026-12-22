@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:file_transfer_plus/net/client.dart';
+import 'package:file_transfer_plus/net/file_ops.dart';
 import 'package:file_transfer_plus/net/protocol.dart';
 import 'package:file_transfer_plus/net/remote_path.dart';
 import 'package:file_transfer_plus/net/server.dart';
@@ -221,6 +222,71 @@ void main() {
     expect(await client.list('/'), isEmpty);
   }, skip: Platform.isWindows ? 'symlinks need privileges' : false);
 
+  test('renames, copies and deletes on the peer', () async {
+    final client = await RemoteClient.connect(endpoint, me);
+    addTearDown(client.close);
+    String at(String a, [String? b, String? c]) => p.join(shared.path, a, b, c);
+    File(at('dir', 'sub', 'a.txt'))
+      ..createSync(recursive: true)
+      ..writeAsStringSync('a')
+      ..setLastModifiedSync(DateTime(2020));
+
+    await client.copy('/dir', '/copy');
+    expect(File(at('copy', 'sub', 'a.txt')).readAsStringSync(), 'a');
+    expect(File(at('copy', 'sub', 'a.txt')).lastModifiedSync(), DateTime(2020));
+    await client.rename('/copy/sub/a.txt', '/copy/b.txt');
+    expect(File(at('copy', 'b.txt')).existsSync(), isTrue);
+
+    await expectLater(client.rename('/copy', '/dir'), throwsRemote('exists'));
+    await expectLater(client.copy('/copy', '/dir'), throwsRemote('exists'));
+    await expectLater(client.copy('/dir', '/dir/x'), throwsRemote('bad_path'));
+    await expectLater(client.delete('/nope'), throwsRemote('not_found'));
+    for (final path in ['/', '//', '']) {
+      await expectLater(client.delete(path), throwsRemote('denied'));
+    }
+    await expectLater(client.delete('/../x'), throwsRemote('bad_path'));
+
+    await client.delete('/dir');
+    await client.delete('/copy/b.txt');
+    expect(shared.listSync(recursive: true).map((e) => e.path), [
+      at('copy'),
+      at('copy', 'sub'),
+    ]);
+  });
+
+  test('deleting and copying never follow links', () async {
+    final outside = Directory(p.join(temp.path, 'outside'))..createSync();
+    final precious = File(p.join(outside.path, 'precious'))..createSync();
+    final folder = Directory(p.join(shared.path, 'dir'))..createSync();
+    Link(p.join(folder.path, 'link')).createSync(outside.path);
+    final client = await RemoteClient.connect(endpoint, me);
+    addTearDown(client.close);
+    await client.copy('/dir', '/copy');
+    expect(
+      FileSystemEntity.isLinkSync(p.join(shared.path, 'copy', 'link')),
+      isTrue,
+    );
+    await expectLater(client.delete('/dir/link'), throwsRemote('denied'));
+    await client.delete('/dir');
+    expect(folder.existsSync(), isFalse);
+
+    // The same for the local pane, which may also delete the link itself.
+    await deleteEntity(p.join(shared.path, 'copy', 'link'));
+    expect(shared.listSync(recursive: true), hasLength(1));
+    expect(precious.existsSync(), isTrue);
+  }, skip: Platform.isWindows ? 'symlinks need privileges' : false);
+
+  test('a failed copy leaves nothing behind', () async {
+    final folder = Directory(p.join(shared.path, 'dir'))..createSync();
+    File(p.join(folder.path, 'a')).createSync();
+    final secret = File(p.join(folder.path, 'secret'))..createSync();
+    Process.runSync('chmod', ['000', secret.path]);
+    final client = await RemoteClient.connect(endpoint, me);
+    addTearDown(client.close);
+    await expectLater(client.copy('/dir', '/copy'), throwsRemote('io'));
+    expect(shared.listSync(), hasLength(1));
+  }, skip: !Platform.isLinux);
+
   test('refuses to commit an incomplete upload', () async {
     final client = await RemoteClient.connect(endpoint, me);
     addTearDown(client.close);
@@ -243,6 +309,9 @@ void main() {
       throwsRemote('read_only'),
     );
     await expectLater(client.createDirectory('/d'), throwsRemote('read_only'));
+    await expectLater(client.delete('/d'), throwsRemote('read_only'));
+    await expectLater(client.rename('/d', '/e'), throwsRemote('read_only'));
+    await expectLater(client.copy('/d', '/e'), throwsRemote('read_only'));
   });
 
   test('recognises unsafe names', () {

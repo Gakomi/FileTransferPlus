@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
+import 'file_ops.dart';
 import 'list_folder.dart';
 import 'log.dart';
 import 'protocol.dart';
@@ -160,6 +161,9 @@ typedef PairingApproval = Future<bool> Function(
 ///   list {path}                      -> {entries: [{name, dir, link, size, mtime}]}
 ///   stat {path}                      -> {dir, size, mtime}
 ///   mkdir {path}                     -> {}
+///   rename {path, to}                -> {}
+///   delete {path}                    -> {working: true}..., {}
+///   copy {path, to}                  -> {working: true}..., {}
 ///   get {path, offset, length}       -> {size, mtime}, data..., {}
 ///   put_begin {path, size, overwrite} -> {upload}
 ///   put {upload, offset, length}, data..., {} -> {}
@@ -177,6 +181,7 @@ class FileServer {
       _certificate = ServerCertificate.generate();
 
   static const _maxConnections = 64;
+  static const _workingInterval = Duration(seconds: 5);
   static const _idleTimeout = Duration(minutes: 5);
   static const _maxFailures = 5;
   static const _lockout = Duration(minutes: 1);
@@ -361,6 +366,19 @@ class FileServer {
           _checkWritable();
           await Directory(await _root.resolve(path)).create(recursive: true);
           await c.sendJson({});
+        case {'op': 'rename', 'path': final String path, 'to': final String to}:
+          await renameEntity(await _changeable(path), await _changeable(to));
+          await c.sendJson({});
+          _onLog(LogEntry('$peer renamed $path to $to'));
+        case {'op': 'delete', 'path': final String path}:
+          await _whileWorking(c, deleteEntity(await _changeable(path)));
+          await c.sendJson({});
+          _onLog(LogEntry('$peer deleted $path'));
+        case {'op': 'copy', 'path': final String path, 'to': final String to}:
+          final target = await _changeable(to);
+          await _whileWorking(c, copyEntity(await _root.resolve(path), target));
+          await c.sendJson({});
+          _onLog(LogEntry('$peer copied $path to $to'));
         case {
           'op': 'get',
           'path': final String path,
@@ -411,6 +429,32 @@ class FileServer {
   void _checkWritable() {
     if (_config.readOnly) {
       throw const RemoteException('read_only', 'This share is read-only');
+    }
+  }
+
+  /// Resolves a path to be changed, which cannot be the shared folder itself.
+  Future<String> _changeable(String path) async {
+    _checkWritable();
+    final local = await _root.resolve(path);
+    if (p.equals(local, _root.path)) {
+      throw const RemoteException(
+        'denied',
+        'The shared folder itself cannot be changed',
+      );
+    }
+    return local;
+  }
+
+  /// Keeps the client from timing out until [work] is done.
+  Future<void> _whileWorking(FrameConnection c, Future<void> work) async {
+    var done = false;
+    final finished = work.whenComplete(() => done = true);
+    // Reported below, unless the client is gone by then.
+    finished.ignore();
+    while (true) {
+      await Future.any([finished, Future<void>.delayed(_workingInterval)]);
+      if (done) return finished;
+      await c.sendJson({'working': true});
     }
   }
 

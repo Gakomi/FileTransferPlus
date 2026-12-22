@@ -1,20 +1,32 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/app_model.dart';
 import '../app/file_source.dart';
 import '../app/pane_controller.dart';
-import '../net/remote_path.dart';
+import '../net/log.dart';
 import '../net/transfers.dart';
+import 'external_drop.dart';
 import 'format.dart';
+import 'item_drag.dart';
+import 'name_dialog.dart';
 
 class FilePane extends StatefulWidget {
-  const FilePane({super.key, required this.model, required this.direction});
+  const FilePane({
+    super.key,
+    required this.model,
+    required this.direction,
+    this.canDrag = false,
+  });
 
   final AppModel model;
 
   /// Upload for the local pane, download for the remote pane.
   final TransferDirection direction;
+
+  /// Whether items can be dragged to the other pane.
+  final bool canDrag;
 
   @override
   State<FilePane> createState() => _FilePaneState();
@@ -22,12 +34,21 @@ class FilePane extends StatefulWidget {
 
 class _FilePaneState extends State<FilePane> {
   final _pathField = TextEditingController();
+  final _focus = FocusNode();
   late final PaneController _pane = _isLocal
       ? widget.model.local
       : widget.model.remote;
   String _shownPath = '';
   String? _lastTapped;
   DateTime _lastTapTime = DateTime(0);
+  Offset _pressedAt = Offset.zero;
+
+  /// Whether taps add to the selection, for touch screens.
+  bool _selecting = false;
+
+  /// Direction of transfers that end in this pane.
+  TransferDirection get _incoming =>
+      _isLocal ? TransferDirection.download : TransferDirection.upload;
 
   bool get _isLocal => widget.direction == TransferDirection.upload;
 
@@ -42,6 +63,7 @@ class _FilePaneState extends State<FilePane> {
   void dispose() {
     _pane.removeListener(_syncPath);
     _pathField.dispose();
+    _focus.dispose();
     super.dispose();
   }
 
@@ -52,6 +74,12 @@ class _FilePaneState extends State<FilePane> {
 
   /// Detects double taps by hand, because onDoubleTap delays every selection.
   void _tap(FileItem item) {
+    _focus.requestFocus();
+    if (_pane.selection.isEmpty) _selecting = false;
+    if (_selecting) {
+      _pane.select(item, additive: true);
+      return;
+    }
     final now = DateTime.now();
     final isDouble =
         _lastTapped == item.path &&
@@ -62,7 +90,7 @@ class _FilePaneState extends State<FilePane> {
       if (item.isDirectory) {
         _pane.open(item.path);
       } else {
-        _transfer([item]);
+        _send(widget.direction, [item]);
       }
       return;
     }
@@ -73,10 +101,16 @@ class _FilePaneState extends State<FilePane> {
     );
   }
 
-  Future<void> _transfer(List<FileItem> items) async {
+  /// Queues [items], asking first if something would be overwritten.
+  Future<void> _send(
+    TransferDirection direction,
+    List<FileItem> items, {
+    String? folder,
+  }) async {
     final model = widget.model;
     if (model.connection == null || items.isEmpty) return;
-    final conflicts = model.conflicts(widget.direction, items);
+    final conflicts = await model.conflicts(direction, items, folder: folder);
+    if (!mounted) return;
     var queued = items;
     if (conflicts.isNotEmpty) {
       final overwrite = await showDialog<bool>(
@@ -106,33 +140,161 @@ class _FilePaneState extends State<FilePane> {
         ),
       );
       if (overwrite == null) return;
-      if (!overwrite) {
-        queued = items.where((item) => !conflicts.contains(item)).toList();
-      } else {
+      queued = items.where((item) => !conflicts.contains(item)).toList();
+      if (overwrite) {
         // Only what was confirmed may overwrite.
-        final fresh = items.where((item) => !conflicts.contains(item)).toList();
-        await model.transfer(widget.direction, conflicts, overwrite: true);
-        queued = fresh;
+        await model.transfer(
+          direction,
+          conflicts,
+          folder: folder,
+          overwrite: true,
+        );
       }
     }
-    await model.transfer(widget.direction, queued);
+    await model.transfer(direction, queued, folder: folder);
+  }
+
+  void _report(String? error) {
+    if (error == null || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(error)));
   }
 
   Future<void> _newFolder() async {
-    final name = await showDialog<String>(
-      context: context,
-      builder: (_) => const _NewFolderDialog(),
-    );
+    if (_pane.source == null) return;
+    final name = await askName(context, title: 'New folder', action: 'Create');
     if (name == null) return;
     try {
       await _pane.createFolder(name);
     } on Object catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not create folder: ${describeError(e)}')),
-      );
+      _report('Could not create folder: ${describeError(e)}');
     }
   }
+
+  void _copy() => widget.model.copyToClipboard(_pane, _pane.selection);
+
+  Future<void> _paste(String folder) async {
+    final clipboard = widget.model.clipboard;
+    final source = _pane.source;
+    if (clipboard == null || source == null) return;
+    if (identical(clipboard.source, source)) {
+      _report(await widget.model.duplicate(_pane, clipboard.items, folder));
+    } else {
+      await _send(_incoming, clipboard.items, folder: folder);
+    }
+  }
+
+  Future<void> _rename() async {
+    final item = _pane.selection.singleOrNull;
+    if (item == null) return;
+    final name = await askName(
+      context,
+      title: 'Rename',
+      action: 'Rename',
+      initial: item.name,
+    );
+    if (name == null || name == item.name) return;
+    _report(await widget.model.rename(_pane, item, name));
+  }
+
+  Future<void> _delete() async {
+    final items = _pane.selection;
+    if (items.isEmpty) return;
+    final what = items.length == 1
+        ? '"${items.single.name}"'
+        : '${items.length} items';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Delete $what?'),
+        content: Text(
+          'This deletes ${items.any((item) => item.isDirectory) ? 'everything inside, too, ' : ''}'
+          'from ${_isLocal ? 'this device' : 'the other device'} and cannot be '
+          'undone.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+    _report(await widget.model.delete(_pane, items));
+  }
+
+  /// Opens the menu for [item], or for the folder itself if null.
+  void _itemMenu(Offset position, FileItem? item, {bool touch = false}) {
+    if (item == null) {
+      _pane.clearSelection();
+    } else if (!_pane.isSelected(item)) {
+      _pane.select(item, additive: _selecting);
+    }
+    _menu(position, touch: touch);
+  }
+
+  /// Opens the menu for the current selection.
+  Future<void> _menu(Offset position, {bool touch = false}) async {
+    if (_pane.source == null) return;
+    _focus.requestFocus();
+    final selection = _pane.selection;
+    final single = selection.singleOrNull;
+    final into = single != null && single.isDirectory ? single : null;
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    PopupMenuItem<VoidCallback> entry(
+      String label,
+      IconData icon,
+      VoidCallback action, {
+      bool enabled = true,
+    }) => PopupMenuItem(
+      value: action,
+      enabled: enabled,
+      child: Row(
+        children: [
+          Icon(icon, size: 18),
+          const SizedBox(width: 12),
+          Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+        ],
+      ),
+    );
+    final action = await showMenu<VoidCallback>(
+      context: context,
+      position: RelativeRect.fromRect(
+        overlay.globalToLocal(position) & Size.zero,
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        entry('Copy', Icons.copy, _copy, enabled: selection.isNotEmpty),
+        entry(
+          into == null ? 'Paste' : 'Paste into "${into.name}"',
+          Icons.paste,
+          () => _paste(into?.path ?? _pane.path),
+          enabled: widget.model.clipboard != null,
+        ),
+        entry('Rename', Icons.edit, _rename, enabled: single != null),
+        entry('Delete', Icons.delete, _delete, enabled: selection.isNotEmpty),
+        const PopupMenuDivider(),
+        entry('New folder', Icons.create_new_folder_outlined, _newFolder),
+        if (touch && selection.isNotEmpty)
+          entry('Select more', Icons.checklist, () => _selecting = true),
+      ],
+    );
+    if (mounted) action?.call();
+  }
+
+  bool _accepts(TransferDragPayload payload) =>
+      payload.direction == _incoming &&
+      _pane.source != null &&
+      widget.model.connection != null;
+
+  void _drop(TransferDragPayload payload, {String? folder}) =>
+      _send(payload.direction, payload.items(), folder: folder);
 
   @override
   Widget build(BuildContext context) => ListenableBuilder(
@@ -172,23 +334,99 @@ class _FilePaneState extends State<FilePane> {
               ),
             ),
           Expanded(
-            child: !attached
-                ? const Center(child: Text('Not connected'))
-                : rows.isEmpty && !_pane.loading && _pane.error == null
-                ? const Center(child: Text('Empty folder'))
-                : LayoutBuilder(
-                    builder: (context, constraints) => ListView.builder(
-                      itemCount: rows.length,
-                      itemExtent: 32,
-                      itemBuilder: (context, index) =>
-                          _row(rows[index], constraints.maxWidth > 480),
+            child: _dropArea(
+              !attached
+                  ? const Center(child: Text('Not connected'))
+                  : rows.isEmpty && !_pane.loading && _pane.error == null
+                  ? const Center(child: Text('Empty folder'))
+                  : LayoutBuilder(
+                      builder: (context, constraints) => ListView.builder(
+                        itemCount: rows.length,
+                        itemExtent: 32,
+                        itemBuilder: (context, index) =>
+                            _row(rows[index], constraints.maxWidth > 480),
+                      ),
                     ),
-                  ),
+            ),
           ),
         ],
       );
     },
   );
+
+  /// Adds shortcuts, the folder's own menu and drop handling to the list.
+  Widget _dropArea(Widget list) {
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyC, control: true): _copy,
+        const SingleActivator(LogicalKeyboardKey.keyV, control: true): () =>
+            _paste(_pane.path),
+        const SingleActivator(LogicalKeyboardKey.f2): _rename,
+        const SingleActivator(LogicalKeyboardKey.delete): _delete,
+        const SingleActivator(
+          LogicalKeyboardKey.keyN,
+          control: true,
+          shift: true,
+        ): _newFolder,
+      },
+      child: Focus(
+        focusNode: _focus,
+        child: ExternalDrop(
+          enabled: !_isLocal && _pane.source != null,
+          onDrop: (items) => _send(TransferDirection.upload, items),
+          onSkipped: (name) => widget.model.log(
+            LogEntry(
+              'Skipped $name: not a file on this device',
+              LogLevel.error,
+            ),
+          ),
+          builder: (context, hovering) => DragTarget<TransferDragPayload>(
+            onWillAcceptWithDetails: (details) => _accepts(details.data),
+            onAcceptWithDetails: (details) => _drop(details.data),
+            builder: (context, dragged, _) => _glow(
+              dragged.isNotEmpty || hovering,
+              // On release, as both this and a row would react to a press.
+              GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  _focus.requestFocus();
+                  _pane.clearSelection();
+                },
+                onSecondaryTapUp: (details) =>
+                    _itemMenu(details.globalPosition, null),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  supportedDevices: const {
+                    PointerDeviceKind.touch,
+                    PointerDeviceKind.stylus,
+                  },
+                  onLongPressStart: (details) =>
+                      _itemMenu(details.globalPosition, null, touch: true),
+                  child: list,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _glow(bool active, Widget child) {
+    final color = Theme.of(context).colorScheme.primary;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 120),
+      foregroundDecoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(6),
+        color: color.withValues(alpha: active ? 0.08 : 0),
+        border: Border.all(
+          color: color.withValues(alpha: active ? 1 : 0),
+          width: 2,
+        ),
+      ),
+      child: child,
+    );
+  }
 
   Widget _toolbar(bool attached) {
     final selection = attached ? _pane.selection : const <FileItem>[];
@@ -236,14 +474,28 @@ class _FilePaneState extends State<FilePane> {
             onPressed: attached ? _pane.refresh : null,
           ),
           IconButton(
-            tooltip: 'New folder',
-            icon: const Icon(Icons.create_new_folder_outlined, size: 20),
-            onPressed: attached ? _newFolder : null,
-          ),
-          IconButton(
             tooltip: _isLocal ? 'Upload selected' : 'Download selected',
             icon: Icon(_isLocal ? Icons.upload : Icons.download, size: 20),
-            onPressed: canTransfer ? () => _transfer(selection) : null,
+            onPressed: canTransfer
+                ? () => _send(widget.direction, selection)
+                : null,
+          ),
+          Builder(
+            builder: (context) => IconButton(
+              tooltip: 'More',
+              icon: const Icon(Icons.more_vert, size: 20),
+              onPressed: attached
+                  ? () {
+                      final button = context.findRenderObject()! as RenderBox;
+                      _menu(
+                        button.localToGlobal(
+                          button.size.bottomRight(Offset.zero),
+                        ),
+                        touch: true,
+                      );
+                    }
+                  : null,
+            ),
           ),
         ],
       ),
@@ -256,13 +508,19 @@ class _FilePaneState extends State<FilePane> {
     final muted = TextStyle(fontSize: 12, color: colors.onSurfaceVariant);
     final expanded = _pane.isExpanded(item);
     final selected = _pane.isSelected(item);
-    return Semantics(
+    final content = Semantics(
       selected: selected,
       child: Material(
         color: selected ? colors.secondaryContainer : Colors.transparent,
         child: InkWell(
           onTap: () => _tap(item),
-          onLongPress: () => _pane.select(item, additive: true),
+          onTapDown: (details) => _pressedAt = details.globalPosition,
+          onSecondaryTapUp: (details) =>
+              _itemMenu(details.globalPosition, item),
+          // Where items can be dragged, [DraggableItem] handles long presses.
+          onLongPress: widget.canDrag
+              ? null
+              : () => _itemMenu(_pressedAt, item, touch: true),
           child: Padding(
             padding: EdgeInsets.only(left: 4 + depth * 16.0, right: 12),
             child: Row(
@@ -318,50 +576,20 @@ class _FilePaneState extends State<FilePane> {
         ),
       ),
     );
-  }
-}
-
-class _NewFolderDialog extends StatefulWidget {
-  const _NewFolderDialog();
-
-  @override
-  State<_NewFolderDialog> createState() => _NewFolderDialogState();
-}
-
-class _NewFolderDialogState extends State<_NewFolderDialog> {
-  final _name = TextEditingController();
-  String? _error;
-
-  @override
-  void dispose() {
-    _name.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    final name = _name.text.trim();
-    if (isSafeName(name)) {
-      Navigator.pop(context, name);
-    } else {
-      setState(() => _error = 'Not a valid folder name');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('New folder'),
-    content: TextField(
-      controller: _name,
-      autofocus: true,
-      onSubmitted: (_) => _submit(),
-      decoration: InputDecoration(labelText: 'Name', errorText: _error),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('Cancel'),
+    if (!widget.canDrag) return content;
+    final draggable = DraggableItem(
+      payload: TransferDragPayload(
+        widget.direction,
+        () => _pane.isSelected(item) ? _pane.selection : [item],
       ),
-      FilledButton(onPressed: _submit, child: const Text('Create')),
-    ],
-  );
+      onHold: (position) => _itemMenu(position, item, touch: true),
+      child: content,
+    );
+    if (!item.isDirectory) return draggable;
+    return DragTarget<TransferDragPayload>(
+      onWillAcceptWithDetails: (details) => _accepts(details.data),
+      onAcceptWithDetails: (details) => _drop(details.data, folder: item.path),
+      builder: (_, dragged, _) => _glow(dragged.isNotEmpty, draggable),
+    );
+  }
 }

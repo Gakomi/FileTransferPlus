@@ -31,7 +31,14 @@ class RemoteClient {
   ) async => RemoteClient._(await FrameConnection.connect(endpoint, self));
 
   Future<Map<String, Object?>> _call(Map<String, Object?> request) {
-    final result = _tail.then((_) => _connection.request(request));
+    final result = _tail.then((_) async {
+      var reply = await _connection.request(request);
+      // Sent now and then during long operations, to show it is still there.
+      while (reply['working'] == true) {
+        reply = await _connection.readReply();
+      }
+      return reply;
+    });
     _tail = result.then(
       (_) {},
       onError: (Object e) {
@@ -84,6 +91,16 @@ class RemoteClient {
 
   Future<void> createDirectory(String path) =>
       _call({'op': 'mkdir', 'path': path});
+
+  Future<void> rename(String from, String to) =>
+      _call({'op': 'rename', 'path': from, 'to': to});
+
+  /// Deletes a file, or a folder with everything in it.
+  Future<void> delete(String path) => _call({'op': 'delete', 'path': path});
+
+  /// Copies a file or folder on the peer itself.
+  Future<void> copy(String from, String to) =>
+      _call({'op': 'copy', 'path': from, 'to': to});
 
   Future<String> beginUpload(
     String path,

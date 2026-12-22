@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../net/client.dart';
+import '../net/file_ops.dart';
 import '../net/list_folder.dart';
 import '../net/protocol.dart';
 import '../net/remote_path.dart';
@@ -28,6 +29,13 @@ abstract interface class FileSource {
   /// Lists a folder, folders first.
   Future<List<FileItem>> list(String path);
   Future<void> createFolder(String path);
+  Future<void> rename(String from, String to);
+
+  /// Deletes a file, or a folder with everything in it.
+  Future<void> delete(String path);
+
+  /// Copies a file or folder within this file system.
+  Future<void> copy(String from, String to);
   String join(String directory, String name);
 
   /// The containing folder, or [path] itself at the top.
@@ -40,29 +48,40 @@ class LocalSource implements FileSource {
 
   @override
   Future<List<FileItem>> list(String path) async {
-    final items = <FileItem>[];
-    for (final entity in await listFolder(path)) {
-      final stat = await FileStat.stat(entity.path);
-      final isDirectory = stat.type == FileSystemEntityType.directory;
-      if (!isDirectory && stat.type != FileSystemEntityType.file) continue;
-      items.add(
-        FileItem(
-          path: entity.path,
-          name: entryName(entity.path),
-          isDirectory: isDirectory,
-          size: isDirectory ? 0 : stat.size,
-          modified: stat.modified,
-        ),
-      );
-    }
+    final items = [
+      for (final entity in await listFolder(path)) ?await itemAt(entity.path),
+    ];
     return items..sort((a, b) {
       if (a.isDirectory != b.isDirectory) return a.isDirectory ? -1 : 1;
       return a.name.toLowerCase().compareTo(b.name.toLowerCase());
     });
   }
 
+  /// Describes a file or folder; null if it is neither or cannot be read.
+  static Future<FileItem?> itemAt(String path) async {
+    final stat = await FileStat.stat(path);
+    final isDirectory = stat.type == FileSystemEntityType.directory;
+    if (!isDirectory && stat.type != FileSystemEntityType.file) return null;
+    return FileItem(
+      path: path,
+      name: entryName(path),
+      isDirectory: isDirectory,
+      size: isDirectory ? 0 : stat.size,
+      modified: stat.modified,
+    );
+  }
+
   @override
   Future<void> createFolder(String path) => Directory(path).create();
+
+  @override
+  Future<void> rename(String from, String to) => renameEntity(from, to);
+
+  @override
+  Future<void> delete(String path) => deleteEntity(path);
+
+  @override
+  Future<void> copy(String from, String to) => copyEntity(from, to);
 
   @override
   String join(String directory, String name) => p.join(directory, name);
@@ -128,6 +147,37 @@ class RemoteSource implements FileSource {
   @override
   Future<void> createFolder(String path) =>
       _call((client) => client.createDirectory(path));
+
+  /// Runs a change on a connection of its own, so that a long one does not
+  /// block browsing. Never repeated, as it may have been done already when the
+  /// connection drops.
+  Future<void> _change(
+    Future<void> Function(RemoteClient client) action,
+  ) async {
+    final client = await RemoteClient.connect(endpoint, _self);
+    try {
+      await action(client);
+    } on RemoteException catch (e) {
+      if (e.code != 'bad_request') rethrow;
+      throw const RemoteException(
+        'outdated',
+        'the other device needs a newer FileTransferPlus',
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  @override
+  Future<void> rename(String from, String to) =>
+      _change((client) => client.rename(from, to));
+
+  @override
+  Future<void> delete(String path) => _change((client) => client.delete(path));
+
+  @override
+  Future<void> copy(String from, String to) =>
+      _change((client) => client.copy(from, to));
 
   @override
   String join(String directory, String name) => remoteJoin(directory, name);
