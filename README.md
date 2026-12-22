@@ -7,14 +7,17 @@ FileZilla-style two-pane window. Built with Flutter.
 
 1. Start the app on both devices. Each shares one folder, by default
    `Downloads/FileTransferPlus`; change it under **Sharing**.
-2. Pick the other device from the list, or enter its address, and type the
-   pairing code shown on that device.
+2. Click the other device under **Nearby devices**. The first time, check that
+   both screens show the same number and choose **Allow** on the other device.
+   After that, one click is enough.
 3. Double-click a file, or select items and press the arrow button. They go to
    the folder open in the other pane.
 
-Connections are encrypted, and the pairing code protects against
-impersonation. Anyone who has the code can open the shared folder, so create a
-new code to revoke access.
+Devices are found through mDNS and UDP broadcast. If a network blocks both, use
+**Enter address** with the pairing code shown on the other device.
+
+Connections are encrypted. Devices you allowed, and anyone with the pairing
+code, can open the shared folder; create a new code to revoke all access.
 
 ## Firewall
 

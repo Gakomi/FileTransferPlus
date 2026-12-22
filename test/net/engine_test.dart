@@ -2,7 +2,6 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:file_transfer_plus/net/client.dart';
-import 'package:file_transfer_plus/net/discovery.dart';
 import 'package:file_transfer_plus/net/protocol.dart';
 import 'package:file_transfer_plus/net/remote_path.dart';
 import 'package:file_transfer_plus/net/server.dart';
@@ -255,32 +254,4 @@ void main() {
     }
     expect(isSafeName('Überfile (1).txt', windows: true), isTrue);
   });
-
-  test('peers discover each other and say goodbye', () async {
-    DiscoveryService create(String id) => DiscoveryService(
-      self: DeviceIdentity(id: id, name: id),
-      tcpPort: 1234,
-      port: 45999,
-      interval: const Duration(milliseconds: 100),
-      targets: [InternetAddress('127.255.255.255')],
-    );
-    final a = create('a');
-    final b = create('b');
-    addTearDown(a.dispose);
-    Future<void> until(bool Function() condition) async {
-      final watch = Stopwatch()..start();
-      while (!condition()) {
-        if (watch.elapsed > const Duration(seconds: 5)) fail('Timed out');
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-      }
-    }
-
-    await a.start();
-    await b.start();
-    await until(() => a.peers.isNotEmpty && b.peers.isNotEmpty);
-    expect(a.peers.single.id, 'b');
-    expect(a.peers.single.port, 1234);
-    b.dispose();
-    await until(() => a.peers.isEmpty);
-  }, skip: Platform.isLinux ? false : 'needs SO_REUSEPORT broadcast');
 }

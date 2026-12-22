@@ -15,6 +15,14 @@ import 'security.dart';
 //   server: {v, id, name, nonce}
 //   {mac: HMAC(key, "client" | clientNonce | serverNonce | cert)}
 //   server: {mac: HMAC(key, "server" | clientNonce | serverNonce | cert)}
+// Without a key, a client can ask the person at the server for it:
+//   hello {magic, v, id, name, pair: SHA-256(nonce)}
+//   server: {v, id, name, nonce}
+//   {nonce}
+//   server, once approved: {key}
+// Both screens show a number derived from the nonces and cert. The client
+// commits to its nonce first, so a man in the middle cannot make them match.
+//
 // Then one JSON request at a time; see server.dart for the operations.
 // key is derived from the pairing code and cert is the SHA-256 fingerprint of
 // the server certificate; see security.dart. TLS also protects the integrity
@@ -32,6 +40,7 @@ const maxHandshakeFrame = 4096;
 const connectTimeout = Duration(seconds: 8);
 const handshakeTimeout = Duration(seconds: 10);
 const ioTimeout = Duration(seconds: 30);
+const approvalTimeout = Duration(seconds: 60);
 
 class ProtocolException implements Exception {
   const ProtocolException(this.message);
@@ -116,6 +125,21 @@ String _mac(
     .convert(utf8.encode('$role|$clientNonce|$serverNonce|$certificate'))
     .toString();
 
+/// Six digits for people to compare on both screens while pairing.
+String _comparisonNumber(
+  String clientNonce,
+  String serverNonce,
+  String certificate,
+) {
+  final digest = sha256.convert(
+    utf8.encode('compare|$clientNonce|$serverNonce|$certificate'),
+  );
+  final value = ByteData.sublistView(Uint8List.fromList(digest.bytes))
+      .getUint32(0);
+  final digits = '${value % 1000000}'.padLeft(6, '0');
+  return '${digits.substring(0, 3)} ${digits.substring(3)}';
+}
+
 bool _sameMac(String expected, Object? actual) {
   if (actual is! String || actual.length != expected.length) return false;
   var diff = 0;
@@ -160,20 +184,7 @@ class FrameConnection {
     Endpoint endpoint,
     DeviceIdentity self,
   ) async {
-    final raw = await Socket.connect(
-      endpoint.host,
-      endpoint.port,
-      timeout: connectTimeout,
-    );
-    final connection = await _secure(
-      raw,
-      () => SecureSocket.secure(
-        raw,
-        context: SecurityContext(),
-        // The handshake below authenticates the certificate instead.
-        onBadCertificate: (_) => true,
-      ),
-    );
+    final connection = await _open(endpoint.host, endpoint.port);
     try {
       await connection
           ._clientHandshake(endpoint.key, self)
@@ -183,6 +194,73 @@ class FrameConnection {
       connection.destroy();
       rethrow;
     }
+  }
+
+  /// Asks the person at device [expectedId] for access and returns its
+  /// endpoint. [onCompare] gets the number that must also appear over there.
+  /// Completing [cancelled] gives up.
+  static Future<Endpoint> requestPairing({
+    required String host,
+    required int port,
+    required String expectedId,
+    required DeviceIdentity self,
+    required void Function(String number) onCompare,
+    required Future<void> cancelled,
+  }) async {
+    final connection = await _open(host, port);
+    unawaited(cancelled.then((_) => connection.destroy()));
+    try {
+      final certificate = connection._peerFingerprint;
+      final nonce = randomToken();
+      await connection.sendJson({
+        'magic': protocolMagic,
+        'v': protocolVersion,
+        'id': self.id,
+        'name': self.name,
+        'pair': sha256.convert(utf8.encode(nonce)).toString(),
+      });
+      final challenge = await connection.readReply(
+        maxLength: maxHandshakeFrame,
+      );
+      final serverNonce = challenge['nonce'];
+      if (serverNonce is! String || challenge['id'] != expectedId) {
+        throw const RemoteException('identity', 'A different device answered');
+      }
+      await connection.sendJson({'nonce': nonce});
+      onCompare(_comparisonNumber(nonce, serverNonce, certificate));
+      final reply = await connection.readFrame(
+        maxLength: maxHandshakeFrame,
+        timeout: approvalTimeout + handshakeTimeout,
+      );
+      throwIfError(reply.json);
+      if (reply.json['key'] case final String key) {
+        return Endpoint(host: host, port: port, key: base64Decode(key));
+      }
+      throw const ProtocolException('Malformed handshake');
+    } finally {
+      connection.destroy();
+    }
+  }
+
+  static Future<FrameConnection> _open(String host, int port) async {
+    final raw = await Socket.connect(host, port, timeout: connectTimeout);
+    return _secure(
+      raw,
+      () => SecureSocket.secure(
+        raw,
+        context: SecurityContext(),
+        // The handshake authenticates the certificate instead.
+        onBadCertificate: (_) => true,
+      ),
+    );
+  }
+
+  String get _peerFingerprint {
+    final certificate = socket.peerCertificate;
+    if (certificate == null) {
+      throw const ProtocolException('Malformed handshake');
+    }
+    return fingerprint(certificate.der);
   }
 
   /// Wraps an accepted socket in TLS; [acceptHandshake] must follow.
@@ -203,9 +281,7 @@ class FrameConnection {
   }
 
   Future<void> _clientHandshake(Uint8List key, DeviceIdentity self) async {
-    final peer = socket.peerCertificate;
-    if (peer == null) throw const ProtocolException('Malformed handshake');
-    final certificate = fingerprint(peer.der);
+    final certificate = _peerFingerprint;
     final nonce = randomToken();
     await sendJson({
       'magic': protocolMagic,
@@ -232,42 +308,77 @@ class FrameConnection {
     }
   }
 
-  /// Authenticates an incoming connection and returns the peer's identity.
-  Future<DeviceIdentity> acceptHandshake(
+  /// Authenticates an incoming connection and returns the peer's identity, or
+  /// null if this was a pairing request, which ends the connection. [approve]
+  /// asks the user; its [gone] future completes if the peer hangs up first.
+  Future<DeviceIdentity?> acceptHandshake(
     Uint8List key,
     String certificate,
-    DeviceIdentity self,
-  ) async {
-    final hello = (await readFrame(maxLength: maxHandshakeFrame)).json;
+    DeviceIdentity self, {
+    required Future<bool> Function(
+      DeviceIdentity peer,
+      String number,
+      Future<void> gone,
+    )
+    approve,
+  }) async {
+    final hello = await _readHandshake();
     if (hello case {
       'magic': protocolMagic,
       'v': final int version,
       'id': final String id,
       'name': final String name,
-      'nonce': final String clientNonce,
     }) {
       if (version != protocolVersion) {
         throw const RemoteException('version', 'Incompatible protocol version');
       }
+      final peer = DeviceIdentity(id: id, name: name);
       final nonce = randomToken();
-      await sendJson({
+      final challenge = {
         'v': protocolVersion,
         'id': self.id,
         'name': self.name,
         'nonce': nonce,
-      });
-      final auth = (await readFrame(maxLength: maxHandshakeFrame)).json;
-      final expected = _mac(key, 'client', clientNonce, nonce, certificate);
-      if (!_sameMac(expected, auth['mac'])) {
-        throw const RemoteException('auth', 'Wrong pairing code');
+      };
+      if (hello case {'nonce': final String clientNonce}) {
+        await sendJson(challenge);
+        final auth = await _readHandshake();
+        final expected = _mac(key, 'client', clientNonce, nonce, certificate);
+        if (!_sameMac(expected, auth['mac'])) {
+          throw const RemoteException('auth', 'Wrong pairing code');
+        }
+        await sendJson({
+          'mac': _mac(key, 'server', clientNonce, nonce, certificate),
+        });
+        return peer;
       }
-      await sendJson({
-        'mac': _mac(key, 'server', clientNonce, nonce, certificate),
-      });
-      return DeviceIdentity(id: id, name: name);
+      if (hello case {'pair': final String commitment}) {
+        await sendJson(challenge);
+        final clientNonce = (await _readHandshake())['nonce'];
+        if (clientNonce is! String ||
+            sha256.convert(utf8.encode(clientNonce)).toString() != commitment) {
+          throw const ProtocolException('Malformed handshake');
+        }
+        // The peer stays silent while waiting, so any event is a hang-up.
+        final gone = _input.moveNext().then((_) {}, onError: (_) {});
+        final approved = await approve(
+          peer,
+          _comparisonNumber(clientNonce, nonce, certificate),
+          gone,
+        );
+        if (!approved) {
+          throw const RemoteException('denied', 'The other device declined');
+        }
+        await sendJson({'key': base64Encode(key)});
+        return null;
+      }
     }
     throw const ProtocolException('Not a FileTransferPlus client');
   }
+
+  Future<Map<String, Object?>> _readHandshake() async =>
+      (await readFrame(maxLength: maxHandshakeFrame).timeout(handshakeTimeout))
+          .json;
 
   Future<void> sendJson(Map<String, Object?> message) =>
       _send(FrameType.json, utf8.encode(jsonEncode(message)));
@@ -281,10 +392,15 @@ class FrameConnection {
     final header = ByteData(5)
       ..setUint8(0, type.index)
       ..setUint32(1, payload.length);
-    socket
-      ..add(header.buffer.asUint8List())
-      ..add(payload);
-    await socket.flush().timeout(ioTimeout);
+    try {
+      socket
+        ..add(header.buffer.asUint8List())
+        ..add(payload);
+      await socket.flush().timeout(ioTimeout);
+    } on StateError {
+      // What a TLS socket throws once the peer has closed it.
+      throw const ProtocolException('Connection lost');
+    }
   }
 
   /// Reads a frame. An oversized or unknown frame is a protocol error.

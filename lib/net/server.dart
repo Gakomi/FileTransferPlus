@@ -31,6 +31,23 @@ class ServerConfig {
   final bool readOnly;
 }
 
+/// A nearby device asking for access, to be shown to the user.
+class PairingRequest {
+  const PairingRequest({
+    required this.name,
+    required this.address,
+    required this.number,
+    required this.respond,
+  });
+
+  final String name;
+  final String address;
+
+  /// Must match the number shown on the other device.
+  final String number;
+  final void Function(bool allow) respond;
+}
+
 /// Handle to a [FileServer] running in its own isolate.
 class FileServerHandle {
   FileServerHandle._(this.port, this._isolate, this._control, this._events);
@@ -43,14 +60,28 @@ class FileServerHandle {
   static Future<FileServerHandle> start(
     ServerConfig config, {
     LogSink? onLog,
+    void Function(PairingRequest? request)? onPairing,
   }) async {
     final events = ReceivePort();
     final ready = Completer<(int, SendPort)>();
+    SendPort? answers;
     events.listen((message) {
       switch (message) {
         case LogEntry():
           onLog?.call(message);
+        case (:final String name, :final String address, :final String number):
+          onPairing?.call(
+            PairingRequest(
+              name: name,
+              address: address,
+              number: number,
+              respond: (allow) => answers?.send((number: number, allow: allow)),
+            ),
+          );
+        case null: // The request was withdrawn, answered or timed out.
+          onPairing?.call(null);
         case (final int port, final SendPort control):
+          answers = control;
           ready.complete((port, control));
         case final String error when !ready.isCompleted:
           ready.completeError(ProtocolException(error));
@@ -69,16 +100,40 @@ class FileServerHandle {
   static Future<void> _run((ServerConfig, SendPort) args) async {
     final (config, events) = args;
     final FileServer server;
+    final control = ReceivePort();
+    final messages = control.asBroadcastStream();
     try {
-      server = await FileServer.bind(config, onLog: events.send);
+      server = await FileServer.bind(
+        config,
+        onLog: events.send,
+        approve: (peer, address, number, gone) async {
+          events.send((name: peer.name, address: address, number: number));
+          try {
+            return await Future.any([
+              messages
+                  .where(
+                    (m) =>
+                        m is ({String number, bool allow}) &&
+                        m.number == number,
+                  )
+                  .map((m) => (m as ({String number, bool allow})).allow)
+                  .first,
+              gone.then((_) => false),
+            ]).timeout(approvalTimeout, onTimeout: () => false);
+          } finally {
+            events.send(null);
+          }
+        },
+      );
     } on IOException catch (e) {
+      control.close();
       events.send('Cannot start server: $e');
       return;
     }
-    final control = ReceivePort();
     events.send((server.port, control.sendPort));
-    final done = await control.first as SendPort;
+    final done = await messages.firstWhere((m) => m is SendPort) as SendPort;
     await server.close();
+    control.close();
     done.send(null);
   }
 
@@ -91,6 +146,15 @@ class FileServerHandle {
   }
 }
 
+/// Asks the user whether [peer] may connect. [gone] completes when the peer
+/// gives up.
+typedef PairingApproval = Future<bool> Function(
+  DeviceIdentity peer,
+  String address,
+  String number,
+  Future<void> gone,
+);
+
 /// Serves one shared folder. Operations, all JSON requests:
 ///   list {path}                      -> {entries: [{name, dir, link, size, mtime}]}
 ///   stat {path}                      -> {dir, size, mtime}
@@ -102,8 +166,13 @@ class FileServerHandle {
 ///   put_abort {upload}               -> {}
 /// Failures are answered with {error, message}.
 class FileServer {
-  FileServer._(this._config, this._root, this._socket, this._onLog)
-    : _key = derivePairingKeySync(_config.code),
+  FileServer._(
+    this._config,
+    this._root,
+    this._socket,
+    this._onLog,
+    this._approve,
+  ) : _key = derivePairingKeySync(_config.code),
       _certificate = ServerCertificate.generate();
 
   static const _maxConnections = 64;
@@ -115,6 +184,8 @@ class FileServer {
   final SharedRoot _root;
   final ServerSocket _socket;
   final LogSink _onLog;
+  final PairingApproval _approve;
+  bool _approving = false;
   final Uint8List _key;
   final ServerCertificate _certificate;
   int _open = 0;
@@ -131,13 +202,14 @@ class FileServer {
   static Future<FileServer> bind(
     ServerConfig config, {
     required LogSink onLog,
+    required PairingApproval approve,
   }) async {
     final root = await SharedRoot.open(config.rootPath);
     final socket = await ServerSocket.bind(
       InternetAddress.anyIPv4,
       config.port,
     );
-    final server = FileServer._(config, root, socket, onLog);
+    final server = FileServer._(config, root, socket, onLog, approve);
     socket.listen(server._accept);
     server._sweeper = Timer.periodic(
       const Duration(minutes: 1),
@@ -186,6 +258,7 @@ class FileServer {
       connection = await FrameConnection.accept(socket, _certificate.context);
       _connections.add(connection);
       final peer = await _authenticate(connection, address);
+      if (peer == null) return; // Paired; the client reconnects with the key.
       while (true) {
         final Frame frame;
         try {
@@ -204,7 +277,7 @@ class FileServer {
     }
   }
 
-  Future<DeviceIdentity> _authenticate(
+  Future<DeviceIdentity?> _authenticate(
     FrameConnection connection,
     String address,
   ) async {
@@ -223,13 +296,28 @@ class FileServer {
           'Too many failed attempts; try again in a minute',
         );
       }
-      final peer = await connection
-          .acceptHandshake(_key, _certificate.fingerprint, _config.identity)
-          .timeout(handshakeTimeout);
+      final peer = await connection.acceptHandshake(
+        _key,
+        _certificate.fingerprint,
+        _config.identity,
+        approve: (peer, number, gone) async {
+          // One prompt at a time, so that nobody can flood the screen.
+          if (_approving) {
+            throw const RemoteException('busy', 'The other device is busy');
+          }
+          _approving = true;
+          try {
+            _onLog(LogEntry('${peer.name} ($address) asks to connect'));
+            return await _approve(peer, address, number, gone);
+          } finally {
+            _approving = false;
+          }
+        },
+      );
       _failures.remove(address);
       return peer;
     } on RemoteException catch (e) {
-      if (e.code == 'auth') {
+      if (e.code == 'auth' || e.code == 'denied') {
         _failures[address] = (
           (_failures[address]?.$1 ?? 0) + 1,
           DateTime.now(),

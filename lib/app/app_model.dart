@@ -1,18 +1,20 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-import '../net/discovery.dart';
 import '../net/log.dart';
 import '../net/protocol.dart';
 import '../net/remote_path.dart';
 import '../net/server.dart';
 import '../net/transfers.dart';
+import '../services/discovery_service.dart';
 import 'file_source.dart';
 import 'pane_controller.dart';
 
@@ -38,13 +40,14 @@ class AppModel extends ChangeNotifier {
     required SharedPreferences preferences,
     required this.localStart,
     required String defaultShare,
+    String? defaultName,
   }) : _preferences = preferences {
     final id = preferences.getString('id') ?? randomToken();
-    final host = Platform.localHostname;
     share = ShareSettings(
       name:
           preferences.getString('name') ??
-          (Platform.isAndroid ? 'Android device' : host),
+          defaultName ??
+          Platform.localHostname,
       code: preferences.getString('code') ?? generatePairingCode(),
       folder: preferences.getString('shareFolder') ?? defaultShare,
       enabled: preferences.getBool('shareEnabled') ?? true,
@@ -61,11 +64,19 @@ class AppModel extends ChangeNotifier {
   }
 
   static const _maxLogEntries = 500;
+  static const _platform = MethodChannel('filetransferplus/platform');
 
   static Future<AppModel> load() async {
+    String? name;
     final String start;
     final String share;
     if (Platform.isAndroid) {
+      try {
+        name = await _platform.invokeMethod<String>('deviceName');
+      } on Exception {
+        // Use the fallback below.
+      }
+      name ??= 'Android device';
       // App-specific storage, usable without any permission.
       final directory =
           await getExternalStorageDirectory() ??
@@ -84,6 +95,7 @@ class AppModel extends ChangeNotifier {
       preferences: await SharedPreferences.getInstance(),
       localStart: start,
       defaultShare: share,
+      defaultName: name,
     );
   }
 
@@ -103,6 +115,16 @@ class AppModel extends ChangeNotifier {
   final Set<PaneController> _stale = {};
   List<String> addresses = const [];
   bool connecting = false;
+
+  /// Nearby device being connected to, or connected.
+  DiscoveredDevice? device;
+
+  /// Number to compare while the other device decides about us.
+  String? comparisonNumber;
+
+  /// A device asking this one for access.
+  final ValueNotifier<PairingRequest?> pairingRequest = ValueNotifier(null);
+  Completer<void>? _cancelConnect;
   bool _disposed = false;
 
   Endpoint? get connection => _remoteSource?.endpoint;
@@ -148,7 +170,6 @@ class AppModel extends ChangeNotifier {
         ))
           for (final address in interface.addresses) address.address,
       ];
-      // Port 0 is ignored by peers: we can find them but are not offered.
       final service = DiscoveryService(
         self: self,
         tcpPort: _server?.port ?? 0,
@@ -171,11 +192,15 @@ class AppModel extends ChangeNotifier {
       readOnly: share.readOnly,
     ),
     onLog: log,
+    onPairing: (request) {
+      if (!_disposed) pairingRequest.value = request;
+    },
   );
 
   Future<void> _stopServices() async {
-    discovery?.dispose();
+    final service = discovery;
     discovery = null;
+    await service?.stop();
     final server = _server;
     _server = null;
     await server?.stop();
@@ -240,33 +265,128 @@ class AppModel extends ChangeNotifier {
     );
   }
 
-  Future<void> connect(String host, int port, String code) async {
-    if (connecting) return;
-    disconnect();
-    connecting = true;
-    _changed();
-    log(LogEntry('Connecting to $host:$port'));
-    try {
+  /// Connects with a pairing code, for devices that discovery cannot see.
+  Future<void> connect(String host, int port, String code) => _connect(
+    '$host:$port',
+    () async {
       final endpoint = await Endpoint.pair(host: host, port: port, code: code);
       final source = await RemoteSource.connect(endpoint, self);
-      if (_disposed) return source.close();
+      await _preferences.setString('lastHost', host);
+      await _preferences.setInt('lastPort', port);
+      return source;
+    },
+  );
+
+  /// One-click connection. The first time, the other device has to agree;
+  /// its key is then remembered until it creates a new pairing code.
+  Future<void> connectTo(DiscoveredDevice target) => _connect(
+    target.name,
+    device: target,
+    () async {
+      final setting = 'key.${target.id}';
+      final saved = _preferences.getString(setting);
+      if (saved != null) {
+        try {
+          return await _tryAddresses(
+            target,
+            (host) => RemoteSource.connect(
+              Endpoint(host: host, port: target.port, key: base64Decode(saved)),
+              self,
+            ),
+          );
+        } on RemoteException catch (e) {
+          if (e.code != 'auth') rethrow;
+          log(LogEntry('${target.name} has a new code; asking again'));
+          await _preferences.remove(setting);
+        }
+      }
+      final endpoint = await _tryAddresses(
+        target,
+        (host) => FrameConnection.requestPairing(
+          host: host,
+          port: target.port,
+          expectedId: target.id,
+          self: self,
+          cancelled: _cancelConnect!.future,
+          onCompare: (number) {
+            comparisonNumber = number;
+            _changed();
+          },
+        ),
+      );
+      comparisonNumber = null;
+      final source = await RemoteSource.connect(endpoint, self);
+      await _preferences.setString(setting, base64Encode(endpoint.key));
+      return source;
+    },
+  );
+
+  /// Tries the next address only while the device could not be reached.
+  Future<T> _tryAddresses<T>(
+    DiscoveredDevice target,
+    Future<T> Function(String host) action,
+  ) async {
+    for (final host in target.addresses) {
+      try {
+        return await action(host);
+      } on Object catch (e) {
+        final last = host == target.addresses.last;
+        final asked = comparisonNumber != null;
+        if (last || asked || !isTransientError(e)) rethrow;
+      }
+      if (_cancelConnect?.isCompleted ?? true) break;
+    }
+    throw const RemoteException('cancelled', 'Cancelled');
+  }
+
+  Future<void> _connect(
+    String label,
+    Future<RemoteSource> Function() open, {
+    DiscoveredDevice? device,
+  }) async {
+    if (connecting) return;
+    disconnect();
+    final cancel = _cancelConnect = Completer<void>();
+    connecting = true;
+    this.device = device;
+    _changed();
+    log(LogEntry('Connecting to $label'));
+    try {
+      final source = await open();
+      if (cancel.isCompleted) {
+        source.close();
+        throw const RemoteException('cancelled', 'Cancelled');
+      }
       _remoteSource = source;
-      log(LogEntry('Connected to $endpoint', LogLevel.success));
-      await _preferences.setString('lastHost', endpoint.host);
-      await _preferences.setInt('lastPort', endpoint.port);
+      log(LogEntry('Connected to $label', LogLevel.success));
       unawaited(remote.attach(source, '/'));
     } on Object catch (e) {
-      log(LogEntry('Connection failed: ${describeError(e)}', LogLevel.error));
+      this.device = null;
+      log(
+        cancel.isCompleted
+            ? LogEntry('Connection to $label cancelled')
+            : LogEntry(
+                'Connection to $label failed: ${describeError(e)}',
+                LogLevel.error,
+              ),
+      );
     } finally {
       connecting = false;
+      comparisonNumber = null;
       _changed();
     }
+  }
+
+  void cancelConnect() {
+    final cancel = _cancelConnect;
+    if (connecting && cancel != null && !cancel.isCompleted) cancel.complete();
   }
 
   void disconnect() {
     final source = _remoteSource;
     if (source == null) return;
     _remoteSource = null;
+    device = null;
     source.close();
     remote.detach();
     log(LogEntry('Disconnected from ${source.endpoint}'));
@@ -369,6 +489,7 @@ class AppModel extends ChangeNotifier {
   Future<void> shutdown() async {
     _disposed = true;
     _refreshTimer?.cancel();
+    cancelConnect();
     _remoteSource?.close();
     await transfers.cancelAll().timeout(
       const Duration(seconds: 5),
@@ -379,6 +500,7 @@ class AppModel extends ChangeNotifier {
     local.dispose();
     remote.dispose();
     logs.dispose();
+    pairingRequest.dispose();
     super.dispose();
   }
 }

@@ -1,186 +1,144 @@
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app/app_model.dart';
-import '../net/discovery.dart';
+import '../services/discovery_service.dart';
+import 'address_dialog.dart';
 import 'share_dialog.dart';
 
-class ConnectBar extends StatefulWidget {
+/// Top toolbar: nearby devices, connected with one click.
+class ConnectBar extends StatelessWidget {
   const ConnectBar({super.key, required this.model});
 
   final AppModel model;
 
   @override
-  State<ConnectBar> createState() => _ConnectBarState();
-}
-
-class _ConnectBarState extends State<ConnectBar> {
-  late final _host = TextEditingController(text: widget.model.lastHost);
-  late final _port = TextEditingController(text: '${widget.model.lastPort}');
-  final _code = TextEditingController();
-  final _codeFocus = FocusNode();
-  String? _hostError;
-  String? _portError;
-  String? _codeError;
-
-  @override
-  void dispose() {
-    _host.dispose();
-    _port.dispose();
-    _code.dispose();
-    _codeFocus.dispose();
-    super.dispose();
-  }
-
-  void _connect() {
-    final host = _host.text.trim();
-    final port = int.tryParse(_port.text) ?? 0;
-    final code = _code.text.trim();
-    setState(() {
-      _hostError = host.isEmpty ? 'Required' : null;
-      _portError = port < 1 || port > 65535 ? 'Invalid' : null;
-      _codeError = code.isEmpty ? 'Required' : null;
-    });
-    if (_hostError != null || _portError != null || _codeError != null) return;
-    widget.model.connect(host, port, code);
-  }
-
-  void _pick(Peer peer) {
-    _host.text = peer.address;
-    _port.text = '${peer.port}';
-    _code.clear();
-    _codeFocus.requestFocus();
-  }
-
-  Widget _field(
-    String label,
-    TextEditingController controller,
-    double width,
-    String? error, {
-    FocusNode? focus,
-    bool digits = false,
-  }) => SizedBox(
-    width: width,
-    child: TextField(
-      controller: controller,
-      focusNode: focus,
-      keyboardType: digits ? TextInputType.number : null,
-      inputFormatters: digits ? [FilteringTextInputFormatter.digitsOnly] : null,
-      autocorrect: false,
-      onSubmitted: (_) => _connect(),
-      decoration: InputDecoration(
-        labelText: label,
-        errorText: error,
-        isDense: true,
-        border: const OutlineInputBorder(),
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: model,
+    builder: (context, _) => Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          StreamBuilder(
+            stream: model.discovery?.devices,
+            builder: (context, snapshot) =>
+                _pill(context, snapshot.data ?? const []),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (model.connecting)
+                FilledButton(
+                  onPressed: model.cancelConnect,
+                  child: const Text('Cancel'),
+                )
+              else if (model.connection != null)
+                FilledButton(
+                  onPressed: model.disconnect,
+                  child: const Text('Disconnect'),
+                ),
+              OutlinedButton.icon(
+                onPressed: model.connecting
+                    ? null
+                    : () => _open(context, AddressDialog(model: model)),
+                icon: const Icon(Icons.keyboard, size: 18),
+                label: const Text('Enter address'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _open(context, ShareDialog(model: model)),
+                icon: const Icon(Icons.folder_shared_outlined, size: 18),
+                label: const Text('Sharing'),
+              ),
+              if (model.comparisonNumber case final number?)
+                Text(
+                  'Choose Allow on ${model.device?.name} if it shows $number',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          SelectableText(
+            model.sharePort == null
+                ? 'This device: ${model.share.name} · sharing is off'
+                : 'This device: ${model.share.name}'
+                      ' · ${model.addresses.join(', ')}'
+                      ' · port ${model.sharePort}'
+                      ' · pairing code ${model.share.code}',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
       ),
     ),
   );
 
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: widget.model,
-    builder: (context, _) {
-      final model = widget.model;
-      final connected = model.connection != null;
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                _field('Host', _host, 180, _hostError),
-                _field('Port', _port, 90, _portError, digits: true),
-                _field(
-                  'Pairing code',
-                  _code,
-                  150,
-                  _codeError,
-                  focus: _codeFocus,
-                ),
-                FilledButton(
-                  onPressed: model.connecting
-                      ? null
-                      : connected
-                      ? model.disconnect
-                      : _connect,
-                  child: Text(
-                    model.connecting
-                        ? 'Connecting…'
-                        : connected
-                        ? 'Disconnect'
-                        : 'Connect',
-                  ),
-                ),
-                OutlinedButton.icon(
-                  onPressed: () => showDialog<void>(
-                    context: context,
-                    builder: (_) => ShareDialog(model: model),
-                  ),
-                  icon: const Icon(Icons.folder_shared_outlined, size: 18),
-                  label: const Text('Sharing'),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            _peers(model.discovery),
-            const SizedBox(height: 4),
-            SelectableText(
-              model.sharePort == null
-                  ? 'This device: ${model.share.name} · sharing is off'
-                  : 'This device: ${model.share.name}'
-                        ' · ${model.addresses.join(', ')}'
-                        ' · port ${model.sharePort}'
-                        ' · pairing code ${model.share.code}',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ],
-        ),
-      );
-    },
-  );
+  static void _open(BuildContext context, Widget dialog) =>
+      showDialog<void>(context: context, builder: (_) => dialog);
 
-  Widget _peers(DiscoveryService? discovery) {
-    if (discovery == null) return const SizedBox.shrink();
-    return ListenableBuilder(
-      listenable: discovery,
-      builder: (context, _) {
-        final peers = discovery.peers;
-        return SizedBox(
-          height: 40,
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            children: [
-              Center(
-                child: Text(
-                  peers.isEmpty
-                      ? 'Looking for devices on this network…'
-                      : 'Devices:',
-                ),
-              ),
-              for (final peer in peers)
-                Padding(
-                  padding: const EdgeInsets.only(left: 8),
-                  child: ActionChip(
-                    avatar: Icon(
-                      peer.platform == 'android'
-                          ? Icons.smartphone
-                          : Icons.computer,
-                      size: 18,
-                    ),
-                    label: Text(peer.name),
-                    tooltip: '${peer.address}:${peer.port}',
-                    onPressed: () => _pick(peer),
-                  ),
-                ),
-            ],
+  Widget _pill(BuildContext context, List<DiscoveredDevice> nearby) {
+    final colors = Theme.of(context).colorScheme;
+    // Keep the device in use visible even if its announcements stop.
+    final active = model.device;
+    final devices = [
+      if (active != null && !nearby.any((d) => d.id == active.id)) active,
+      ...nearby,
+    ];
+    return Container(
+      height: 48,
+      decoration: ShapeDecoration(
+        color: colors.surfaceContainerHigh,
+        shape: const StadiumBorder(),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16),
+        children: [
+          Icon(
+            model.connection == null ? Icons.cast : Icons.cast_connected,
+            color: colors.primary,
           ),
-        );
-      },
+          const SizedBox(width: 8),
+          Center(
+            child: Text(
+              devices.isEmpty
+                  ? 'Looking for nearby devices…'
+                  : 'Nearby devices',
+            ),
+          ),
+          for (final device in devices)
+            Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: Center(child: _chip(device)),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chip(DiscoveredDevice device) {
+    final active = model.device?.id == device.id;
+    return ChoiceChip(
+      avatar: active && model.connecting
+          ? const CircularProgressIndicator(strokeWidth: 2)
+          : Icon(switch (device.platform) {
+              'windows' => Icons.window,
+              'linux' => Icons.terminal,
+              'android' => Icons.android,
+              _ => Icons.devices,
+            }, size: 18),
+      showCheckmark: false,
+      label: Text(device.name),
+      tooltip: '${device.platform} · ${device.addresses.first}:${device.port}',
+      selected: active,
+      // The active device stays enabled, as a disabled chip looks unavailable.
+      onSelected: model.connecting && !active
+          ? null
+          : (_) {
+              if (!active) model.connectTo(device);
+            },
     );
   }
 }

@@ -5,6 +5,7 @@ import '../net/transfers.dart';
 import 'connect_bar.dart';
 import 'file_pane.dart';
 import 'log_view.dart';
+import 'pairing_prompt.dart';
 import 'queue_view.dart';
 import 'split_view.dart';
 
@@ -23,40 +24,44 @@ class HomePage extends StatelessWidget {
       direction: TransferDirection.download,
     );
     return Scaffold(
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) => Column(
-            children: [
-              ConnectBar(model: model),
-              const Divider(height: 1),
-              Expanded(
-                child:
-                    constraints.maxWidth >= 800 && constraints.maxHeight >= 500
-                    ? SplitView(
-                        axis: Axis.vertical,
-                        initialFraction: 0.18,
-                        first: log,
-                        second: SplitView(
+      body: PairingPrompt(
+        request: model.pairingRequest,
+        child: SafeArea(
+          child: LayoutBuilder(
+            builder: (context, constraints) => Column(
+              children: [
+                ConnectBar(model: model),
+                const Divider(height: 1),
+                Expanded(
+                  child:
+                      constraints.maxWidth >= 800 &&
+                          constraints.maxHeight >= 500
+                      ? SplitView(
                           axis: Axis.vertical,
-                          initialFraction: 0.68,
-                          first: SplitView(
-                            axis: Axis.horizontal,
-                            first: local,
-                            second: remote,
+                          initialFraction: 0.18,
+                          first: log,
+                          second: SplitView(
+                            axis: Axis.vertical,
+                            initialFraction: 0.68,
+                            first: SplitView(
+                              axis: Axis.horizontal,
+                              first: local,
+                              second: remote,
+                            ),
+                            second: queue,
                           ),
-                          second: queue,
+                        )
+                      : _Tabs(
+                          tabs: {
+                            'Local': local,
+                            'Remote': remote,
+                            'Queue': queue,
+                            'Log': log,
+                          },
                         ),
-                      )
-                    : _Tabs(
-                        tabs: {
-                          'Local': local,
-                          'Remote': remote,
-                          'Queue': queue,
-                          'Log': log,
-                        },
-                      ),
-              ),
-            ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
