@@ -48,7 +48,7 @@ class LocalSource implements FileSource {
       items.add(
         FileItem(
           path: entity.path,
-          name: p.basename(entity.path),
+          name: entryName(entity.path),
           isDirectory: isDirectory,
           size: isDirectory ? 0 : stat.size,
           modified: stat.modified,

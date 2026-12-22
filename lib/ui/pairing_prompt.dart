@@ -1,13 +1,21 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../app/app_model.dart';
+import '../net/remote_path.dart';
 import '../net/server.dart';
 
 /// Shows a dialog over [child] while another device asks for access.
 class PairingPrompt extends StatefulWidget {
-  const PairingPrompt({super.key, required this.request, required this.child});
+  const PairingPrompt({
+    super.key,
+    required this.request,
+    required this.model,
+    required this.child,
+  });
 
   final ValueListenable<PairingRequest?> request;
+  final AppModel model;
   final Widget child;
 
   @override
@@ -27,6 +35,15 @@ class _PairingPromptState extends State<PairingPrompt> {
   void dispose() {
     widget.request.removeListener(_update);
     super.dispose();
+  }
+
+  String get _access {
+    final share = widget.model.share;
+    final what = share.folder == everything
+        ? 'all files on this device'
+        : share.folder;
+    return 'It can then ${share.readOnly ? 'read' : 'read and change'} $what '
+        'at any time.';
   }
 
   void _update() {
@@ -60,7 +77,7 @@ class _PairingPromptState extends State<PairingPrompt> {
               const SizedBox(height: 8),
               Text(
                 'Only allow this if the other device shows the same number. '
-                'It can then open your shared folder at any time.\n\n'
+                '$_access\n\n'
                 'Address: ${request.address}',
               ),
             ],

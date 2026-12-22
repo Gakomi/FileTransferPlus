@@ -98,6 +98,10 @@ class DiscoveryService {
 
   /// Targets that the last heartbeat could not be sent to.
   final Set<String> _unreachable = {};
+
+  /// Addresses already logged, to report each only once.
+  final Set<String> _peers = {};
+  String _loggedTargets = '';
   Timer? _timer;
   BonsoirBroadcast? _advertiser;
   BonsoirDiscovery? _browser;
@@ -251,6 +255,7 @@ class DiscoveryService {
       reusePort: Platform.isLinux,
     );
     if (_stopped) return socket.close();
+    socket.broadcastEnabled = true;
     _socket = socket;
     socket.listen(
       (event) {
@@ -281,6 +286,11 @@ class DiscoveryService {
     if (tcpPort == 0) return;
     final targets = broadcastTargets ?? await _broadcastAddresses();
     if (_stopped) return;
+    final label = targets.map((target) => target.address).join(', ');
+    if (label != _loggedTargets) {
+      _loggedTargets = label;
+      onLog?.call(LogEntry('Announcing to $label'));
+    }
     await Future.wait(targets.map(_sendHeartbeat));
   }
 
@@ -288,31 +298,32 @@ class DiscoveryService {
   /// so each interface's subnet is addressed too. Dart does not expose
   /// netmasks; /24 is assumed, which covers typical home and office LANs.
   static Future<List<InternetAddress>> _broadcastAddresses() async {
-    final result = {'255.255.255.255'};
+    final result = <String>{};
     try {
-      final interfaces = await NetworkInterface.list(
+      for (final interface in await NetworkInterface.list(
         type: InternetAddressType.IPv4,
-      );
-      final lan = Platform.isAndroid
-          ? interfaces.where((i) => isAndroidLan(i.name)).toList()
-          : interfaces;
-      for (final address in (lan.isEmpty ? interfaces : lan).expand(
-        (i) => i.addresses,
       )) {
-        final bytes = address.rawAddress;
-        result.add('${bytes[0]}.${bytes[1]}.${bytes[2]}.255');
+        for (final address in interface.addresses) {
+          if (!isLan(interface.name, address.address)) continue;
+          final bytes = address.rawAddress;
+          result.add('${bytes[0]}.${bytes[1]}.${bytes[2]}.255');
+        }
       }
     } on SocketException {
       // Fall back to the limited broadcast.
     }
-    return result.map(InternetAddress.new).toList();
+    return [...result, '255.255.255.255'].map(InternetAddress.new).toList();
   }
 
-  /// Whether an Android interface is Wi-Fi, a hotspot or a wired network, as
-  /// opposed to mobile data or a VPN.
+  /// Whether an interface leads to a real network, as opposed to containers,
+  /// virtual machines, VPNs or mobile data.
   @visibleForTesting
-  static bool isAndroidLan(String name) =>
-      RegExp(r'^(wlan|swlan|ap|softap|eth|rndis|usb)').hasMatch(name);
+  static bool isLan(String name, String address) =>
+      !address.startsWith(RegExp(r'127\.|172\.1[78]\.')) &&
+      !RegExp(
+        r'^(lo$|docker|br-|veth|virbr|vmnet|vboxnet|tun|tap|wg|tailscale|zt'
+        r'|rmnet|ccmni|dummy)|vEthernet|VirtualBox|VMware',
+      ).hasMatch(name);
 
   /// Sends from a socket of its own: Dart closes a socket when a send fails,
   /// so one unreachable target would otherwise end discovery for good.
@@ -364,14 +375,33 @@ class DiscoveryService {
       return;
     }
     if (json is! Map) return;
+    final address = datagram.address.address;
+    // Version 0.1.0 announced itself differently and cannot be paired with.
+    if (json case {'magic': protocolMagic, 'name': final String name}) {
+      if (_peers.length < _maxDevices && _peers.add(address)) {
+        final label = name.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), '');
+        onLog?.call(
+          LogEntry(
+            '${String.fromCharCodes(label.runes.take(64))} ($address) runs '
+            'FileTransferPlus 0.1.0, which is too old. Update it there; on '
+            'Android, uninstall the old version first.',
+            LogLevel.error,
+          ),
+        );
+      }
+      return;
+    }
     final device = _device(
       id: json['id'],
       name: json['name'],
       platform: json['os'],
       port: json['port'],
-      addresses: [datagram.address.address],
+      addresses: [address],
     );
     if (device == null) return;
+    if (_peers.length < _maxDevices && _peers.add(address)) {
+      onLog?.call(LogEntry('Received an announcement from $address'));
+    }
     final isNew = !_heartbeats.containsKey(device.id);
     if (isNew && _heartbeats.length >= _maxDevices) return;
     _heartbeats[device.id] = (device, DateTime.now());

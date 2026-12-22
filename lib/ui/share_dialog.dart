@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import '../app/app_model.dart';
 import '../net/protocol.dart';
+import '../net/remote_path.dart';
 
 /// Settings for what this device offers to others.
 class ShareDialog extends StatefulWidget {
@@ -37,7 +38,9 @@ class _ShareDialogState extends State<ShareDialog> {
     final folder = _folder.text.trim();
     setState(() {
       _nameError = name.isEmpty ? 'Required' : null;
-      _folderError = !p.isAbsolute(folder)
+      _folderError = folder == everything
+          ? null
+          : !p.isAbsolute(folder)
           ? 'Enter a full path'
           : FileSystemEntity.isFileSync(folder)
           ? 'This is a file'
@@ -92,6 +95,7 @@ class _ShareDialogState extends State<ShareDialog> {
             controller: _folder,
             decoration: InputDecoration(
               labelText: 'Shared folder',
+              helperText: '/ shares all files',
               errorText: _folderError,
             ),
           ),
@@ -111,7 +115,7 @@ class _ShareDialogState extends State<ShareDialog> {
           ),
           const SizedBox(height: 8),
           Text(
-            'Anyone with the code can open everything in the shared folder. '
+            'Anyone with the code can open everything shared here. '
             'Connections are encrypted.',
             style: Theme.of(context).textTheme.bodySmall,
           ),

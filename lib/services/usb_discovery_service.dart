@@ -6,6 +6,24 @@ import '../net/protocol.dart';
 import 'discovery_service.dart';
 import 'firewall_service.dart' show CommandRunner;
 
+/// Where the Android SDK usually keeps adb.
+List<String> sdkAdbPaths(
+  Map<String, String> environment, {
+  required bool windows,
+}) {
+  final slash = windows ? r'\' : '/';
+  final base = environment[windows ? 'LOCALAPPDATA' : 'HOME'];
+  return [
+    for (final sdk in [
+      environment['ANDROID_HOME'],
+      environment['ANDROID_SDK_ROOT'],
+      if (base != null) [base, 'Android', 'Sdk'].join(slash),
+    ])
+      if (sdk != null && sdk.isNotEmpty)
+        [sdk, 'platform-tools', windows ? 'adb.exe' : 'adb'].join(slash),
+  ];
+}
+
 /// Finds Android phones on a USB cable and tunnels a local port to the app on
 /// each of them with `adb forward`. Linux and Windows only.
 class UsbDiscoveryService {
@@ -42,6 +60,7 @@ class UsbDiscoveryService {
   /// Last problem logged per serial, to report each only once.
   final Map<String, String> _hints = {};
   String? _adb;
+  String? _preferred;
   bool _reportedMissing = false;
   bool _stopped = false;
   Timer? _timer;
@@ -50,7 +69,10 @@ class UsbDiscoveryService {
   Stream<List<DiscoveredDevice>> get devices => _changes.stream;
   List<DiscoveredDevice> get current => _current;
 
-  void start() {
+  /// Uses [adb] if given, and otherwise looks for it.
+  void start({String? adb}) {
+    if (_stopped) return;
+    _adb = _preferred = adb;
     if (_os == 'linux' || _os == 'windows') _polling = _poll();
   }
 
@@ -118,22 +140,11 @@ class UsbDiscoveryService {
     return null;
   }
 
-  /// PATH first, then where the Android SDK is usually installed.
-  List<String> _candidates() {
-    final windows = _os == 'windows';
-    final slash = windows ? r'\' : '/';
-    final base = _environment[windows ? 'LOCALAPPDATA' : 'HOME'];
-    return [
-      'adb',
-      for (final sdk in [
-        _environment['ANDROID_HOME'],
-        _environment['ANDROID_SDK_ROOT'],
-        if (base != null) [base, 'Android', 'Sdk'].join(slash),
-      ])
-        if (sdk != null && sdk.isNotEmpty)
-          [sdk, 'platform-tools', windows ? 'adb.exe' : 'adb'].join(slash),
-    ];
-  }
+  List<String> _candidates() => [
+    ?_preferred,
+    'adb',
+    ...sdkAdbPaths(_environment, windows: _os == 'windows'),
+  ];
 
   /// Model by serial of the usable phones; logs why others are not.
   Map<String, String> _parse(String output) {

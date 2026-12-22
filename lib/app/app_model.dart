@@ -15,6 +15,7 @@ import '../net/protocol.dart';
 import '../net/remote_path.dart';
 import '../net/server.dart';
 import '../net/transfers.dart';
+import '../services/adb_installer_service.dart';
 import '../services/discovery_service.dart';
 import '../services/firewall_service.dart';
 import '../services/usb_discovery_service.dart';
@@ -70,9 +71,10 @@ class AppModel extends ChangeNotifier {
   static const _platform = MethodChannel('filetransferplus/platform');
 
   static Future<AppModel> load() async {
+    final preferences = await SharedPreferences.getInstance();
     String? name;
     final String start;
-    final String share;
+    final List<String> oldShares;
     if (Platform.isAndroid) {
       try {
         name = await _platform.invokeMethod<String>('deviceName');
@@ -80,26 +82,38 @@ class AppModel extends ChangeNotifier {
         // Use the fallback below.
       }
       name ??= 'Android device';
-      // Until file access is allowed, only the app's own folder can be shared.
-      final directory =
-          await getExternalStorageDirectory() ??
-          await getApplicationDocumentsDirectory();
       start = '/';
-      share = p.join(directory.path, 'Shared');
+      oldShares = [p.join(androidStorage, 'Download', 'FileTransferPlus')];
     } else {
       final environment = Platform.environment;
       start =
           environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'] ??
           Directory.current.path;
       final downloads = await getDownloadsDirectory();
-      share = p.join(downloads?.path ?? start, 'FileTransferPlus');
+      oldShares = [p.join(downloads?.path ?? start, 'FileTransferPlus')];
     }
+    await dropOldShare(preferences, oldShares);
     return AppModel(
-      preferences: await SharedPreferences.getInstance(),
+      preferences: preferences,
       localStart: start,
-      defaultShare: share,
+      defaultShare: everything,
       defaultName: name,
     );
+  }
+
+  /// Earlier versions shared a folder in Downloads and could save that default
+  /// as if it had been chosen. Forgets it once, so that choosing the same
+  /// folder afterwards is respected.
+  @visibleForTesting
+  static Future<void> dropOldShare(
+    SharedPreferences preferences,
+    List<String> oldShares,
+  ) async {
+    if (preferences.getBool('sharesRoot') ?? false) return;
+    if (oldShares.contains(preferences.getString('shareFolder'))) {
+      await preferences.remove('shareFolder');
+    }
+    await preferences.setBool('sharesRoot', true);
   }
 
   final SharedPreferences _preferences;
@@ -164,7 +178,7 @@ class AppModel extends ChangeNotifier {
   /// Shows local files at once, and goes online after [networkReady].
   Future<void> start({Future<void>? networkReady}) async {
     _usbChanges = usb.devices.listen((_) => _publishNearby());
-    usb.start();
+    unawaited(_startUsb());
     await Future.wait([
       local.attach(const LocalSource(), localStart),
       Future.value(networkReady).then((_) => _startServices()),
@@ -172,8 +186,33 @@ class AppModel extends ChangeNotifier {
     if (Platform.isAndroid) {
       needsStorageAccess = true;
       _changed();
+      // One after the other, as only one system dialog can be open.
+      await _requestNearbyDevices();
       await checkStorageAccess();
       if (needsStorageAccess) await requestStorageAccess();
+    }
+  }
+
+  /// Needs adb, which is downloaded the first time.
+  Future<void> _startUsb() async {
+    if (!Platform.isLinux && !Platform.isWindows) return;
+    final installer = AdbInstallerService(
+      supportDirectory: await getApplicationSupportDirectory(),
+      onLog: log,
+    );
+    final adb = await installer.ensureAdb();
+    if (!_disposed) usb.start(adb: adb);
+  }
+
+  /// Android 13+; older versions report it as granted.
+  Future<void> _requestNearbyDevices() async {
+    try {
+      final status = await Permission.nearbyWifiDevices.request();
+      if (!status.isGranted) {
+        log(LogEntry('Nearby devices permission: ${status.name}'));
+      }
+    } on Exception catch (e) {
+      log(LogEntry('Nearby devices permission: $e', LogLevel.error));
     }
   }
 
@@ -181,7 +220,9 @@ class AppModel extends ChangeNotifier {
     if (_disposed) return;
     if (share.enabled) {
       try {
-        await Directory(share.folder).create(recursive: true);
+        if (share.folder != everything) {
+          await Directory(share.folder).create(recursive: true);
+        }
         _server = await _startServer(defaultTcpPort).onError<ProtocolException>(
           // E.g. a second instance; any free port works with discovery.
           (_, _) => _startServer(0),
@@ -272,29 +313,10 @@ class AppModel extends ChangeNotifier {
     if (_disposed || needsStorageAccess == !granted) return;
     needsStorageAccess = !granted;
     _changed();
-    if (granted) await _useSharedStorage();
-  }
-
-  /// Shares the whole phone as soon as that is possible, unless the user chose
-  /// another folder.
-  Future<void> _useSharedStorage() async {
-    log(LogEntry('Storage access granted', LogLevel.success));
-    unawaited(local.refresh());
-    if (_preferences.getBool('sharesRoot') ?? false) return;
-    await _preferences.setBool('sharesRoot', true);
-    // Earlier versions saved this default by themselves.
-    final previous = p.join(androidStorage, 'Download', 'FileTransferPlus');
-    final saved = _preferences.getString('shareFolder');
-    if (saved != null && saved != previous) return;
-    await updateShare(
-      ShareSettings(
-        name: share.name,
-        code: share.code,
-        folder: '/',
-        enabled: share.enabled,
-        readOnly: share.readOnly,
-      ),
-    );
+    if (granted) {
+      log(LogEntry('Storage access granted', LogLevel.success));
+      await local.refresh();
+    }
   }
 
   /// Connects with a pairing code, for devices that discovery cannot see.
@@ -451,8 +473,9 @@ class AppModel extends ChangeNotifier {
     if (identical(pane, remote)) ...{
       '/': '/',
       if (device?.platform == 'android') androidStorage: androidStorage,
+      if (device?.platform == 'linux') '/home': '/home',
     } else ...{
-      if (!Platform.isWindows) '/': '/',
+      Platform.isWindows ? 'Drives' : '/': '/',
       if (Platform.isAndroid)
         androidStorage: androidStorage
       else

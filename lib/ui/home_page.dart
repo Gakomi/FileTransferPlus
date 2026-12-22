@@ -25,6 +25,7 @@ class HomePage extends StatelessWidget {
     );
     return Scaffold(
       body: PairingPrompt(
+        model: model,
         request: model.pairingRequest,
         child: SafeArea(
           child: LayoutBuilder(

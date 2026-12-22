@@ -19,7 +19,10 @@ const _androidFolders = [
 /// Lists [path]. Android does not let apps list `/`, `/storage` or
 /// `/storage/emulated`, although folders inside can be opened, so there the
 /// well-known ones are returned instead.
+///
+/// On Windows, `/` lists the drives.
 Future<List<FileSystemEntity>> listFolder(String path) async {
+  if (Platform.isWindows && path == '/') return _drives();
   try {
     return await Directory(path).list(followLinks: false).toList();
   } on FileSystemException {
@@ -38,6 +41,31 @@ Future<List<FileSystemEntity>> listFolder(String path) async {
     if (result.isEmpty) rethrow;
     return result;
   }
+}
+
+/// Name to show for [path]; a drive `C:\` is `C:`.
+String entryName(String path) {
+  final name = p.basename(path);
+  return name.endsWith(r':\') ? name.substring(0, 2) : name;
+}
+
+Future<List<FileSystemEntity>> _drives() async {
+  final drives = [
+    for (var letter = 65; letter <= 90; letter++)
+      Directory('${String.fromCharCode(letter)}:\\'),
+  ];
+  // A disconnected network drive can take very long to answer.
+  final found = await Future.wait([
+    for (final drive in drives)
+      drive
+          .exists()
+          .timeout(const Duration(seconds: 2), onTimeout: () => false)
+          .onError<FileSystemException>((_, _) => false),
+  ]);
+  return [
+    for (final (index, drive) in drives.indexed)
+      if (found[index]) drive,
+  ];
 }
 
 /// Folders directly inside [path] that lead to a well-known Android folder or

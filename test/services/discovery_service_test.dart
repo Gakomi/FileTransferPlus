@@ -128,14 +128,46 @@ void main() {
     expect(received, hasLength(2));
   }, skip: Platform.isLinux ? false : 'needs 127.0.0.2');
 
-  test('tells Wi-Fi from mobile data on Android', () {
-    expect(
-      ['wlan0', 'swlan0', 'ap0'].every(DiscoveryService.isAndroidLan),
-      isTrue,
-    );
-    expect(
-      ['rmnet_data0', 'ccmni1', 'tun0'].any(DiscoveryService.isAndroidLan),
-      isFalse,
-    );
+  test('reports devices running version 0.1.0', () async {
+    final logs = <String>[];
+    final service = create('a', onLog: logs.add);
+    addTearDown(service.stop);
+    await service.start();
+    final socket = await RawDatagramSocket.bind('127.0.0.1', 0);
+    addTearDown(socket.close);
+    for (var i = 0; i < 2; i++) {
+      socket.send(
+        utf8.encode(
+          '{"magic":"FTPLUS","v":2,"type":"announce","id":"x",'
+          '"name":"Android device","platform":"android","port":45455}',
+        ),
+        InternetAddress('127.0.0.1'),
+        45999,
+      );
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+    expect(logs.where((l) => l.contains('too old')), hasLength(1));
+    expect(service.current, isEmpty);
+  });
+
+  test('skips virtual interfaces and mobile data', () {
+    for (final (name, address) in [
+      ('wlan0', '192.168.68.109'),
+      ('enp3s0', '10.0.0.5'),
+      ('Wi-Fi', '192.168.1.2'),
+      ('swlan0', '192.168.43.1'),
+    ]) {
+      expect(DiscoveryService.isLan(name, address), isTrue, reason: name);
+    }
+    for (final (name, address) in [
+      ('lo', '127.0.0.1'),
+      ('docker0', '172.17.0.1'),
+      ('br-1a2b', '172.20.0.1'),
+      ('eth9', '172.18.0.1'),
+      ('rmnet_data0', '10.1.2.3'),
+      ('vEthernet (WSL)', '172.25.0.1'),
+    ]) {
+      expect(DiscoveryService.isLan(name, address), isFalse, reason: name);
+    }
   });
 }

@@ -13,7 +13,7 @@ class MainActivity : FlutterActivity() {
     private val multicastLock by lazy {
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         wifi.createMulticastLock("FileTransferPlus:discovery").apply {
-            setReferenceCounted(true)
+            setReferenceCounted(false)
         }
     }
 

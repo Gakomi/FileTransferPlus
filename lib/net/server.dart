@@ -417,7 +417,7 @@ class FileServer {
   Future<List<Map<String, Object?>>> _list(String path) async {
     final entries = <Map<String, Object?>>[];
     for (final entity in await listFolder(await _root.resolve(path))) {
-      final name = p.basename(entity.path);
+      final name = entryName(entity.path);
       if (name.endsWith(partSuffix)) continue;
       final isLink = entity is Link;
       if (isLink && !await _root.contains(entity.path)) continue;
