@@ -7,14 +7,20 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// Covers the UDP layer; mDNS needs the platform's daemon.
 void main() {
-  DiscoveryService create(String id, {int tcpPort = 1234}) => DiscoveryService(
+  DiscoveryService create(
+    String id, {
+    int tcpPort = 1234,
+    List<InternetAddress>? targets,
+    void Function(String)? onLog,
+  }) => DiscoveryService(
     self: DeviceIdentity(id: id, name: 'Device $id'),
     tcpPort: tcpPort,
     udpPort: 45999,
     interval: const Duration(milliseconds: 100),
     timeout: const Duration(milliseconds: 300),
     useMdns: false,
-    broadcastTargets: [InternetAddress('127.255.255.255')],
+    broadcastTargets: targets ?? [InternetAddress('127.255.255.255')],
+    onLog: (entry) => onLog?.call(entry.message),
   );
 
   Future<List<DiscoveredDevice>> next(
@@ -68,5 +74,68 @@ void main() {
     send('{"id":"ok","name":"ok","os":"windows","port":1}');
     final devices = await next(service, (d) => d.isNotEmpty);
     expect(devices.single.id, 'ok');
+  });
+
+  test('an unreachable target does not end discovery', () async {
+    final logs = <String>[];
+    final a = create(
+      'a',
+      targets: [InternetAddress('::1'), InternetAddress('127.255.255.255')],
+      onLog: logs.add,
+    );
+    addTearDown(a.stop);
+    await a.start();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+    final b = create('b');
+    addTearDown(b.stop);
+    await b.start();
+    await next(a, (d) => d.isNotEmpty);
+    await next(b, (d) => d.isNotEmpty);
+    expect(logs.where((l) => l.startsWith('Cannot announce')), hasLength(1));
+  }, skip: Platform.isLinux ? false : 'needs SO_REUSEPORT broadcast');
+
+  test('answers heartbeats directly, but not replies', () async {
+    final service = create('a', targets: const []);
+    addTearDown(service.stop);
+    await service.start();
+    final peer = await RawDatagramSocket.bind(
+      '127.0.0.2',
+      45999,
+      reusePort: true,
+    );
+    addTearDown(peer.close);
+    final received = <Object?>[];
+    peer.listen((event) {
+      final datagram = event == RawSocketEvent.read ? peer.receive() : null;
+      if (datagram != null) {
+        received.add(jsonDecode(utf8.decode(datagram.data)));
+      }
+    });
+    Future<void> send(String extra) async {
+      peer.send(
+        utf8.encode('{"id":"p","name":"p","os":"linux","port":1$extra}'),
+        InternetAddress('127.0.0.1'),
+        45999,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+
+    await send('');
+    await send('');
+    expect(received, hasLength(2));
+    expect(received.first, containsPair('reply', true));
+    await send(',"reply":true');
+    expect(received, hasLength(2));
+  }, skip: Platform.isLinux ? false : 'needs 127.0.0.2');
+
+  test('tells Wi-Fi from mobile data on Android', () {
+    expect(
+      ['wlan0', 'swlan0', 'ap0'].every(DiscoveryService.isAndroidLan),
+      isTrue,
+    );
+    expect(
+      ['rmnet_data0', 'ccmni1', 'tun0'].any(DiscoveryService.isAndroidLan),
+      isFalse,
+    );
   });
 }

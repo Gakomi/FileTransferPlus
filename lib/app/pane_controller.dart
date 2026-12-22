@@ -1,9 +1,13 @@
 import 'package:flutter/foundation.dart';
 
+import '../net/log.dart';
 import 'file_source.dart';
 
 /// State of one file pane: a root folder with inline-expandable subfolders.
 class PaneController extends ChangeNotifier {
+  PaneController({this.onLog});
+
+  final LogSink? onLog;
   FileSource? _source;
   String _path = '';
   final Map<String, List<FileItem>> _children = {};
@@ -65,7 +69,7 @@ class PaneController extends ChangeNotifier {
   }
 
   /// Makes [path] the root folder. On failure the current one stays open.
-  Future<void> open(String path) => _load(() async {
+  Future<void> open(String path) => _load(path, () async {
     final items = await _source!.list(path);
     return () {
       _path = path;
@@ -79,7 +83,7 @@ class PaneController extends ChangeNotifier {
 
   Future<void> up() => open(_source!.parent(_path));
 
-  Future<void> refresh() => _load(() async {
+  Future<void> refresh() => _load(_path, () async {
     final source = _source!;
     final root = _path;
     final loaded = {root: await source.list(root)};
@@ -107,7 +111,7 @@ class PaneController extends ChangeNotifier {
       _changed();
       return;
     }
-    await _load(() async {
+    await _load(item.path, () async {
       final items = await _source!.list(item.path);
       return () {
         _children[item.path] = items;
@@ -133,7 +137,11 @@ class PaneController extends ChangeNotifier {
   }
 
   /// Runs [action] and applies its result unless a newer load superseded it.
-  Future<void> _load(Future<VoidCallback> Function() action) async {
+  /// Failures, such as protected system folders, are shown and logged.
+  Future<void> _load(
+    String path,
+    Future<VoidCallback> Function() action,
+  ) async {
     if (_source == null) return;
     final generation = ++_generation;
     _loading = true;
@@ -149,6 +157,7 @@ class PaneController extends ChangeNotifier {
     if (generation != _generation) return;
     _loading = false;
     _error = error;
+    if (error != null) onLog?.call(LogEntry('$path: $error', LogLevel.error));
     apply?.call();
     _changed();
   }

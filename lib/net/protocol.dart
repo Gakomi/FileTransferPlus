@@ -196,6 +196,34 @@ class FrameConnection {
     }
   }
 
+  /// Asks who is listening, without authenticating either side. Only good for
+  /// choosing which key to use.
+  static Future<DeviceIdentity> identify(
+    String host,
+    int port,
+    DeviceIdentity self,
+  ) async {
+    final connection = await _open(host, port);
+    try {
+      await connection.sendJson({
+        'magic': protocolMagic,
+        'v': protocolVersion,
+        'id': self.id,
+        'name': self.name,
+        'nonce': randomToken(),
+      });
+      final reply = await connection
+          .readReply(maxLength: maxHandshakeFrame)
+          .timeout(handshakeTimeout);
+      if (reply case {'id': final String id, 'name': final String name}) {
+        return DeviceIdentity(id: id, name: name);
+      }
+      throw const ProtocolException('Malformed handshake');
+    } finally {
+      connection.destroy();
+    }
+  }
+
   /// Asks the person at device [expectedId] for access and returns its
   /// endpoint. [onCompare] gets the number that must also appear over there.
   /// Completing [cancelled] gives up.
@@ -342,7 +370,12 @@ class FrameConnection {
       };
       if (hello case {'nonce': final String clientNonce}) {
         await sendJson(challenge);
-        final auth = await _readHandshake();
+        final Map<String, Object?> auth;
+        try {
+          auth = await _readHandshake();
+        } on ProtocolException {
+          return null; // Only wanted to know who we are; see [identify].
+        }
         final expected = _mac(key, 'client', clientNonce, nonce, certificate);
         if (!_sameMac(expected, auth['mac'])) {
           throw const RemoteException('auth', 'Wrong pairing code');

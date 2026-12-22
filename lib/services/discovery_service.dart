@@ -8,7 +8,9 @@ import 'package:flutter/foundation.dart';
 import '../net/log.dart';
 import '../net/protocol.dart';
 
-/// A device on this network that accepts connections.
+enum ConnectionType { wifi, usb }
+
+/// A device on this network, or on a USB cable, that accepts connections.
 @immutable
 class DiscoveredDevice {
   const DiscoveredDevice({
@@ -17,6 +19,7 @@ class DiscoveredDevice {
     required this.platform,
     required this.addresses,
     required this.port,
+    this.connectionType = ConnectionType.wifi,
   });
 
   final String id;
@@ -28,6 +31,9 @@ class DiscoveredDevice {
   /// IPv4 addresses, most reliable first.
   final List<String> addresses;
   final int port;
+  final ConnectionType connectionType;
+
+  String get host => addresses.first;
 
   @override
   bool operator ==(Object other) =>
@@ -36,10 +42,11 @@ class DiscoveredDevice {
       other.name == name &&
       other.platform == platform &&
       other.port == port &&
+      other.connectionType == connectionType &&
       listEquals(other.addresses, addresses);
 
   @override
-  int get hashCode => Object.hash(id, name, platform, port);
+  int get hashCode => Object.hash(id, name, platform, port, connectionType);
 }
 
 /// Finds devices through mDNS and, for networks that filter multicast, UDP
@@ -50,7 +57,7 @@ class DiscoveryService {
     required this.self,
     required this.tcpPort,
     this.udpPort = defaultDiscoveryPort,
-    this.interval = const Duration(seconds: 2),
+    this.interval = const Duration(milliseconds: 1500),
     this.timeout = const Duration(seconds: 6),
     this.useMdns = true,
     this.useUdp = true,
@@ -88,6 +95,9 @@ class DiscoveryService {
 
   List<DiscoveredDevice> _current = const [];
   RawDatagramSocket? _socket;
+
+  /// Targets that the last heartbeat could not be sent to.
+  final Set<String> _unreachable = {};
   Timer? _timer;
   BonsoirBroadcast? _advertiser;
   BonsoirDiscovery? _browser;
@@ -111,7 +121,8 @@ class DiscoveryService {
 
   /// Starts both layers. One failing never affects the other.
   Future<void> start() => Future.wait([
-    if (useMdns) _guard('mDNS', _startMdns),
+    if (useMdns)
+      _guard('mDNS', () => _startMdns().timeout(const Duration(seconds: 10))),
     if (useUdp) _guard('UDP', _startUdp),
   ]);
 
@@ -226,6 +237,13 @@ class DiscoveryService {
   // --- UDP ---
 
   Future<void> _startUdp() async {
+    await _listen();
+    if (_stopped) return;
+    _timer = Timer.periodic(interval, (_) => _tick());
+    await _tick();
+  }
+
+  Future<void> _listen() async {
     final socket = await RawDatagramSocket.bind(
       InternetAddress.anyIPv4,
       udpPort,
@@ -233,7 +251,6 @@ class DiscoveryService {
       reusePort: Platform.isLinux,
     );
     if (_stopped) return socket.close();
-    socket.broadcastEnabled = true;
     _socket = socket;
     socket.listen(
       (event) {
@@ -243,19 +260,28 @@ class DiscoveryService {
       },
       // E.g. Windows reports ICMP "port unreachable" here; not fatal.
       onError: (Object _) {},
+      // Dart closes a socket after any error; the next tick opens a new one.
+      onDone: () {
+        if (identical(_socket, socket)) _socket = null;
+      },
     );
-    _timer = Timer.periodic(interval, (_) => _tick());
-    await _tick();
   }
 
   Future<void> _tick() async {
     final cutoff = DateTime.now().subtract(timeout);
     _heartbeats.removeWhere((_, entry) => entry.$2.isBefore(cutoff));
     _publish();
+    if (_socket == null) {
+      try {
+        await _listen();
+      } on SocketException {
+        // The next tick tries again.
+      }
+    }
     if (tcpPort == 0) return;
     final targets = broadcastTargets ?? await _broadcastAddresses();
     if (_stopped) return;
-    targets.forEach(_sendHeartbeat);
+    await Future.wait(targets.map(_sendHeartbeat));
   }
 
   /// The limited broadcast only leaves through one interface on most systems,
@@ -267,7 +293,12 @@ class DiscoveryService {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
       );
-      for (final address in interfaces.expand((i) => i.addresses)) {
+      final lan = Platform.isAndroid
+          ? interfaces.where((i) => isAndroidLan(i.name)).toList()
+          : interfaces;
+      for (final address in (lan.isEmpty ? interfaces : lan).expand(
+        (i) => i.addresses,
+      )) {
         final bytes = address.rawAddress;
         result.add('${bytes[0]}.${bytes[1]}.${bytes[2]}.255');
       }
@@ -277,17 +308,50 @@ class DiscoveryService {
     return result.map(InternetAddress.new).toList();
   }
 
-  void _sendHeartbeat(InternetAddress target) {
+  /// Whether an Android interface is Wi-Fi, a hotspot or a wired network, as
+  /// opposed to mobile data or a VPN.
+  @visibleForTesting
+  static bool isAndroidLan(String name) =>
+      RegExp(r'^(wlan|swlan|ap|softap|eth|rndis|usb)').hasMatch(name);
+
+  /// Sends from a socket of its own: Dart closes a socket when a send fails,
+  /// so one unreachable target would otherwise end discovery for good.
+  Future<void> _sendHeartbeat(
+    InternetAddress target, {
+    bool reply = false,
+  }) async {
     final message = jsonEncode({
       'id': self.id,
       'name': self.name,
       'os': Platform.operatingSystem,
       'port': tcpPort,
+      // Replies are not answered, or two devices would never stop.
+      if (reply) 'reply': true,
     });
+    RawDatagramSocket? socket;
+    Object? error;
     try {
-      _socket?.send(utf8.encode(message), target, udpPort);
-    } on SocketException {
-      // Interface down or unreachable; the next heartbeat tries again.
+      socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      socket
+        ..listen((_) {}, onError: (Object e) => error = e)
+        ..broadcastEnabled = true
+        ..send(utf8.encode(message), target, udpPort);
+      // A failed send is reported to the listener shortly afterwards.
+      await Future<void>.delayed(Duration.zero);
+    } on Object catch (e) {
+      error = e;
+    } finally {
+      socket?.close();
+    }
+    if (_stopped) return;
+    if (error == null) {
+      _unreachable.remove(target.address);
+    } else if (_unreachable.add(target.address)) {
+      final reason = switch (error) {
+        SocketException(:final osError?) => osError.message,
+        _ => '$error',
+      };
+      onLog?.call(LogEntry('Cannot announce to ${target.address}: $reason'));
     }
   }
 
@@ -312,7 +376,9 @@ class DiscoveryService {
     if (isNew && _heartbeats.length >= _maxDevices) return;
     _heartbeats[device.id] = (device, DateTime.now());
     // Answer directly in case our broadcasts don't reach this device.
-    if (isNew && tcpPort != 0) _sendHeartbeat(datagram.address);
+    if (tcpPort != 0 && json['reply'] != true) {
+      unawaited(_sendHeartbeat(datagram.address, reply: true));
+    }
     _publish();
   }
 

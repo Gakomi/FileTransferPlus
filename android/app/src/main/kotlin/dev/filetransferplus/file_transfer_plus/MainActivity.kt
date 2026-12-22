@@ -13,12 +13,13 @@ class MainActivity : FlutterActivity() {
     private val multicastLock by lazy {
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         wifi.createMulticastLock("FileTransferPlus:discovery").apply {
-            setReferenceCounted(false)
+            setReferenceCounted(true)
         }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        multicastLock.acquire()
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             "filetransferplus/platform",
@@ -34,13 +35,8 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    override fun onStart() {
-        super.onStart()
-        multicastLock.acquire()
-    }
-
-    override fun onStop() {
-        multicastLock.release()
-        super.onStop()
+    override fun onDestroy() {
+        if (multicastLock.isHeld) multicastLock.release()
+        super.onDestroy()
     }
 }

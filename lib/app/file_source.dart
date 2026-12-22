@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 
 import '../net/client.dart';
+import '../net/list_folder.dart';
 import '../net/protocol.dart';
 import '../net/remote_path.dart';
 
@@ -40,7 +41,7 @@ class LocalSource implements FileSource {
   @override
   Future<List<FileItem>> list(String path) async {
     final items = <FileItem>[];
-    await for (final entity in Directory(path).list(followLinks: false)) {
+    for (final entity in await listFolder(path)) {
       final stat = await FileStat.stat(entity.path);
       final isDirectory = stat.type == FileSystemEntityType.directory;
       if (!isDirectory && stat.type != FileSystemEntityType.file) continue;

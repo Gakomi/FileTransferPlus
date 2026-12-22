@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
 
+import 'list_folder.dart';
 import 'log.dart';
 import 'protocol.dart';
 import 'remote_path.dart';
@@ -415,8 +416,7 @@ class FileServer {
 
   Future<List<Map<String, Object?>>> _list(String path) async {
     final entries = <Map<String, Object?>>[];
-    final directory = Directory(await _root.resolve(path));
-    await for (final entity in directory.list(followLinks: false)) {
+    for (final entity in await listFolder(await _root.resolve(path))) {
       final name = p.basename(entity.path);
       if (name.endsWith(partSuffix)) continue;
       final isLink = entity is Link;

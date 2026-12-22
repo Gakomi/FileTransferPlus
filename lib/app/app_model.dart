@@ -9,6 +9,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../net/list_folder.dart';
 import '../net/log.dart';
 import '../net/protocol.dart';
 import '../net/remote_path.dart';
@@ -16,6 +17,7 @@ import '../net/server.dart';
 import '../net/transfers.dart';
 import '../services/discovery_service.dart';
 import '../services/firewall_service.dart';
+import '../services/usb_discovery_service.dart';
 import 'file_source.dart';
 import 'pane_controller.dart';
 
@@ -78,11 +80,11 @@ class AppModel extends ChangeNotifier {
         // Use the fallback below.
       }
       name ??= 'Android device';
-      // App-specific storage, usable without any permission.
+      // Until file access is allowed, only the app's own folder can be shared.
       final directory =
           await getExternalStorageDirectory() ??
           await getApplicationDocumentsDirectory();
-      start = directory.path;
+      start = '/';
       share = p.join(directory.path, 'Shared');
     } else {
       final environment = Platform.environment;
@@ -102,8 +104,8 @@ class AppModel extends ChangeNotifier {
 
   final SharedPreferences _preferences;
   final String localStart;
-  final PaneController local = PaneController();
-  final PaneController remote = PaneController();
+  late final PaneController local = PaneController(onLog: log);
+  late final PaneController remote = PaneController(onLog: log);
   final ValueNotifier<List<LogEntry>> logs = ValueNotifier(const []);
   late final TransferManager transfers;
   late final firewall = FirewallService(
@@ -115,6 +117,20 @@ class AppModel extends ChangeNotifier {
   late ShareSettings share;
 
   DiscoveryService? discovery;
+  late UsbDiscoveryService usb = UsbDiscoveryService(onLog: log);
+  StreamSubscription<void>? _wifiChanges;
+  StreamSubscription<void>? _usbChanges;
+  final _nearbyChanges = StreamController<List<DiscoveredDevice>>.broadcast();
+
+  /// Devices on USB cables, then those on the network. A phone reachable both
+  /// ways is listed twice, so that the faster cable can be chosen.
+  List<DiscoveredDevice> get nearby => [...usb.current, ...?discovery?.current];
+  Stream<List<DiscoveredDevice>> get nearbyChanges => _nearbyChanges.stream;
+
+  void _publishNearby() {
+    if (!_disposed) _nearbyChanges.add(nearby);
+  }
+
   FileServerHandle? _server;
   RemoteSource? _remoteSource;
   Timer? _refreshTimer;
@@ -147,6 +163,8 @@ class AppModel extends ChangeNotifier {
 
   /// Shows local files at once, and goes online after [networkReady].
   Future<void> start({Future<void>? networkReady}) async {
+    _usbChanges = usb.devices.listen((_) => _publishNearby());
+    usb.start();
     await Future.wait([
       local.attach(const LocalSource(), localStart),
       Future.value(networkReady).then((_) => _startServices()),
@@ -155,6 +173,7 @@ class AppModel extends ChangeNotifier {
       needsStorageAccess = true;
       _changed();
       await checkStorageAccess();
+      if (needsStorageAccess) await requestStorageAccess();
     }
   }
 
@@ -184,6 +203,7 @@ class AppModel extends ChangeNotifier {
         onLog: log,
       );
       discovery = service;
+      _wifiChanges = service.devices.listen((_) => _publishNearby());
       await service.start();
     } on Object catch (e) {
       log(LogEntry('Discovery failed: ${describeError(e)}', LogLevel.error));
@@ -208,6 +228,7 @@ class AppModel extends ChangeNotifier {
   Future<void> _stopServices() async {
     final service = discovery;
     discovery = null;
+    await _wifiChanges?.cancel();
     await service?.stop();
     final server = _server;
     _server = null;
@@ -229,8 +250,6 @@ class AppModel extends ChangeNotifier {
 
   /// Android only: whether shared storage still needs the user's permission.
   bool needsStorageAccess = false;
-
-  static const _androidStorage = '/storage/emulated/0';
 
   /// Android 11+ has a separate "all files" switch; older versions, where it
   /// is reported as restricted, use the classic storage permission.
@@ -256,17 +275,22 @@ class AppModel extends ChangeNotifier {
     if (granted) await _useSharedStorage();
   }
 
-  /// Files in the app's own folder are invisible to other apps, so move to
-  /// the regular storage as soon as that is possible.
+  /// Shares the whole phone as soon as that is possible, unless the user chose
+  /// another folder.
   Future<void> _useSharedStorage() async {
     log(LogEntry('Storage access granted', LogLevel.success));
-    unawaited(local.open(_androidStorage));
-    if (_preferences.getString('shareFolder') != null) return;
+    unawaited(local.refresh());
+    if (_preferences.getBool('sharesRoot') ?? false) return;
+    await _preferences.setBool('sharesRoot', true);
+    // Earlier versions saved this default by themselves.
+    final previous = p.join(androidStorage, 'Download', 'FileTransferPlus');
+    final saved = _preferences.getString('shareFolder');
+    if (saved != null && saved != previous) return;
     await updateShare(
       ShareSettings(
         name: share.name,
         code: share.code,
-        folder: p.join(_androidStorage, 'Download', 'FileTransferPlus'),
+        folder: '/',
         enabled: share.enabled,
         readOnly: share.readOnly,
       ),
@@ -291,7 +315,10 @@ class AppModel extends ChangeNotifier {
     target.name,
     device: target,
     () async {
-      final setting = 'key.${target.id}';
+      final id = target.connectionType == ConnectionType.usb
+          ? await _usbAppId(target)
+          : target.id;
+      final setting = 'key.$id';
       final saved = _preferences.getString(setting);
       if (saved != null) {
         try {
@@ -313,7 +340,7 @@ class AppModel extends ChangeNotifier {
         (host) => FrameConnection.requestPairing(
           host: host,
           port: target.port,
-          expectedId: target.id,
+          expectedId: id,
           self: self,
           cancelled: _cancelConnect!.future,
           onCompare: (number) {
@@ -328,6 +355,24 @@ class AppModel extends ChangeNotifier {
       return source;
     },
   );
+
+  /// A cable only reveals the phone's serial number. Asking the app for its id
+  /// lets a phone that was already allowed over Wi-Fi skip a new approval.
+  Future<String> _usbAppId(DiscoveredDevice target) async {
+    try {
+      return (await FrameConnection.identify(
+        target.host,
+        target.port,
+        self,
+      )).id;
+    } on Object catch (e) {
+      if (!isTransientError(e)) rethrow;
+      throw const RemoteException(
+        'not_running',
+        'open FileTransferPlus on the phone and turn on sharing there',
+      );
+    }
+  }
 
   /// Tries the next address only while the device could not be reached.
   Future<T> _tryAddresses<T>(
@@ -400,6 +445,20 @@ class AppModel extends ChangeNotifier {
     log(LogEntry('Disconnected from ${source.endpoint}'));
     _changed();
   }
+
+  /// Places to jump to in a pane, by label.
+  Map<String, String> shortcuts(PaneController pane) => {
+    if (identical(pane, remote)) ...{
+      '/': '/',
+      if (device?.platform == 'android') androidStorage: androidStorage,
+    } else ...{
+      if (!Platform.isWindows) '/': '/',
+      if (Platform.isAndroid)
+        androidStorage: androidStorage
+      else
+        'Home': localStart,
+    },
+  };
 
   PaneController _target(TransferDirection direction) =>
       direction == TransferDirection.upload ? remote : local;
@@ -504,7 +563,10 @@ class AppModel extends ChangeNotifier {
       onTimeout: () {},
     );
     transfers.dispose();
+    await _usbChanges?.cancel();
+    await usb.stop();
     await _stopServices();
+    unawaited(_nearbyChanges.close());
     local.dispose();
     remote.dispose();
     logs.dispose();

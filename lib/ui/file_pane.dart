@@ -214,6 +214,17 @@ class _FilePaneState extends State<FilePane> {
               ),
             ),
           ),
+          PopupMenuButton<String>(
+            tooltip: 'Go to',
+            icon: const Icon(Icons.drive_folder_upload, size: 20),
+            enabled: attached,
+            onSelected: _pane.open,
+            itemBuilder: (_) => [
+              for (final MapEntry(key: label, value: path)
+                  in widget.model.shortcuts(_pane).entries)
+                PopupMenuItem(value: path, child: Text(label)),
+            ],
+          ),
           IconButton(
             tooltip: 'Parent folder',
             icon: const Icon(Icons.arrow_upward, size: 20),

@@ -20,9 +20,8 @@ class ConnectBar extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           StreamBuilder(
-            stream: model.discovery?.devices,
-            builder: (context, snapshot) =>
-                _pill(context, snapshot.data ?? const []),
+            stream: model.nearbyChanges,
+            builder: (context, _) => _pill(context, model.nearby),
           ),
           const SizedBox(height: 8),
           Wrap(
@@ -120,6 +119,7 @@ class ConnectBar extends StatelessWidget {
 
   Widget _chip(DiscoveredDevice device) {
     final active = model.device?.id == device.id;
+    final usb = device.connectionType == ConnectionType.usb;
     return ChoiceChip(
       avatar: active && model.connecting
           ? const CircularProgressIndicator(strokeWidth: 2)
@@ -130,8 +130,21 @@ class ConnectBar extends StatelessWidget {
               _ => Icons.devices,
             }, size: 18),
       showCheckmark: false,
-      label: Text(device.name),
-      tooltip: '${device.platform} · ${device.addresses.first}:${device.port}',
+      label: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(device.name),
+          const SizedBox(width: 6),
+          Icon(
+            usb ? Icons.usb : Icons.wifi,
+            size: 16,
+            semanticLabel: usb ? 'USB' : 'Wi-Fi',
+          ),
+        ],
+      ),
+      tooltip: usb
+          ? 'USB cable'
+          : 'Wi-Fi · ${device.platform} · ${device.host}:${device.port}',
       selected: active,
       // The active device stays enabled, as a disabled chip looks unavailable.
       onSelected: model.connecting && !active

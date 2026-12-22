@@ -19,6 +19,15 @@ Devices are found through mDNS and UDP broadcast. If a network blocks both, use
 Connections are encrypted. Devices you allowed, and anyone with the pairing
 code, can open the shared folder; create a new code to revoke all access.
 
+## USB cable
+
+On Linux and Windows, an Android phone on a USB cable appears under **Nearby
+devices** with a USB icon, next to its Wi-Fi entry. This needs:
+
+- `adb` (Android platform-tools) on the computer, in `PATH` or the default SDK folder
+- **USB debugging** on the phone, under Developer options, allowed for this computer
+- FileTransferPlus open on the phone, with sharing on
+
 ## Firewall
 
 The app uses UDP 45454 (discovery) and TCP 45455 (transfers). At startup it
@@ -38,6 +47,10 @@ private networks only.
 If port 45455 is taken, the app picks another one and shows it in the window.
 
 ## Android
+
+Once "All files access" is allowed, the phone shares `/`, so devices you approve
+can read and change everything the app can, unless you choose another folder in
+the sharing settings. Android keeps some system folders closed to all apps.
 
 "All files access" is needed to browse the phone's storage. Without it, only
 the app's own folder is available. Google Play restricts this permission to

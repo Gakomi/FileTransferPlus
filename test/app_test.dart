@@ -7,6 +7,7 @@ import 'package:file_transfer_plus/net/protocol.dart';
 import 'package:file_transfer_plus/net/server.dart';
 import 'package:file_transfer_plus/net/transfers.dart';
 import 'package:file_transfer_plus/services/discovery_service.dart';
+import 'package:file_transfer_plus/services/usb_discovery_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
@@ -119,6 +120,21 @@ void main() {
     expect(find.text('Not connected'), findsOneWidget);
   });
 
+  testWidgets('jumps to / and logs folders that cannot be opened', (
+    tester,
+  ) async {
+    await setUpApp(tester, const Size(1280, 800));
+    await tester.tap(find.byTooltip('Go to').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('/').last);
+    await until(tester, () => model.local.path == '/');
+    expect(model.local.items.map((i) => i.path), contains('/usr'));
+
+    await tester.runAsync(() => model.local.open('/proc/1/fd'));
+    expect(model.local.path, '/');
+    expect(model.logs.value.last.message, '/proc/1/fd: Permission denied');
+  }, skip: !Platform.isLinux);
+
   testWidgets('asks before overwriting', (tester) async {
     await setUpApp(tester, const Size(1280, 800));
     File(path('shared', 'notes.txt')).writeAsStringSync('old');
@@ -145,21 +161,75 @@ void main() {
     expect(find.text('Disconnect'), findsNothing);
   });
 
+  DiscoveredDevice device(
+    String id,
+    String name,
+    ConnectionType type, [
+    int? port,
+  ]) => DiscoveredDevice(
+    id: id,
+    name: name,
+    platform: 'android',
+    addresses: const ['127.0.0.1'],
+    port: port ?? server.port,
+    connectionType: type,
+  );
+
   /// Lists the test server in the pill bar, as if just discovered.
-  Future<void> discover(WidgetTester tester) async {
+  Future<void> discover(WidgetTester tester, {bool usb = false}) async {
     model.discovery = _FakeDiscovery([
-      DiscoveredDevice(
-        id: 's',
-        name: 'Living room',
-        platform: 'android',
-        addresses: const ['127.0.0.1'],
-        port: server.port,
-      ),
+      device('s', 'Living room', ConnectionType.wifi),
     ]);
+    if (usb) {
+      model.usb = _FakeUsb([device('usb:123', 'Pixel 9', ConnectionType.usb)]);
+    }
     await tester.pumpWidget(const SizedBox());
     await tester.pumpWidget(FileTransferPlusApp(model: model));
     await tester.pump();
   }
+
+  testWidgets('USB and Wi-Fi share one approval', (tester) async {
+    await setUpApp(tester, const Size(1280, 800));
+    await discover(tester, usb: true);
+    expect(find.byIcon(Icons.usb), findsOneWidget);
+    expect(find.byIcon(Icons.wifi), findsOneWidget);
+
+    await tester.tap(find.text('Living room'));
+    await until(tester, () => incoming != null);
+    incoming!.respond(true);
+    await until(tester, () => model.remote.items.isNotEmpty);
+    await until(tester, () => incoming == null);
+    await tester.tap(find.text('Pixel 9'));
+    await tester.pump();
+    await until(tester, () => model.remote.items.isNotEmpty);
+    expect(model.device!.connectionType, ConnectionType.usb);
+    expect(incoming, isNull);
+  });
+
+  testWidgets('a phone can be approved over USB alone', (tester) async {
+    await setUpApp(tester, const Size(1280, 800));
+    await discover(tester, usb: true);
+    await tester.tap(find.text('Pixel 9'));
+    await until(tester, () => incoming != null);
+    incoming!.respond(true);
+    await until(tester, () => model.remote.items.isNotEmpty);
+    await until(tester, () => incoming == null);
+  });
+
+  testWidgets('explains when the app is closed on the phone', (tester) async {
+    await setUpApp(tester, const Size(1280, 800));
+    await tester.runAsync(() async {
+      // adb accepts the connection, then drops it if nothing listens there.
+      final closed = await ServerSocket.bind('127.0.0.1', 0);
+      closed.listen((socket) => socket.destroy());
+      await model.connectTo(
+        device('usb:1', 'Phone', ConnectionType.usb, closed.port),
+      );
+      await closed.close();
+    });
+    await tester.pump();
+    expect(find.textContaining('open FileTransferPlus'), findsOneWidget);
+  });
 
   testWidgets('one click connects, asking the other side once', (tester) async {
     await setUpApp(tester, const Size(1280, 800));
@@ -252,6 +322,17 @@ class _FakeDiscovery extends DiscoveryService {
   final List<DiscoveredDevice> _devices;
 
   @override
-  Stream<List<DiscoveredDevice>> get devices => _stream;
-  late final _stream = Stream.value(_devices).asBroadcastStream();
+  List<DiscoveredDevice> get current => _devices;
+}
+
+class _FakeUsb extends UsbDiscoveryService {
+  _FakeUsb(this._devices);
+
+  final List<DiscoveredDevice> _devices;
+
+  @override
+  List<DiscoveredDevice> get current => _devices;
+
+  @override
+  Future<void> stop() async {}
 }
